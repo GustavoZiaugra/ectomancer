@@ -105,7 +105,7 @@ defmodule Ectomancer.MixProject do
       {:plug_crypto, ">= 2.2.1 and < 3.0.0", optional: true},
       {:oban, "~> 2.18", optional: true},
       # Floor >= 0.8.4 fixes GHSA-cj7w-j579-gc42 (terminal escape sequence injection)
-      {:igniter, "~> 0.8.4", optional: true},
+      {:igniter, "~> 0.9.0", optional: true},
 
       # Development and testing
       {:credo, "~> 1.7", only: [:dev, :test], runtime: false},
