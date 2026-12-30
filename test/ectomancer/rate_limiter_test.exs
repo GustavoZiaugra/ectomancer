@@ -1,24 +1,42 @@
 defmodule Ectomancer.RateLimiterTest do
-  use ExUnit.Case, async: true
+  use ExUnit.Case, async: false
 
   setup do
     Ectomancer.RateLimiter.reset()
     :ok
   end
 
-  describe "init/0" do
-    test "creates ETS table on first call" do
-      Ectomancer.RateLimiter.reset()
-      assert :ets.info(:ectomancer_rate_limit) == :undefined
+  describe "the ETS table" do
+    test "exists from the start and does not belong to the caller" do
+      owner = :ets.info(:ectomancer_rate_limit, :owner)
 
-      Ectomancer.RateLimiter.init()
-      assert :ets.info(:ectomancer_rate_limit) != :undefined
+      assert owner == Process.whereis(Ectomancer.RateLimiter.Table)
+      assert Ectomancer.RateLimiter.init() == :ok
+      assert :ets.info(:ectomancer_rate_limit, :owner) == owner
     end
 
-    test "is idempotent" do
-      Ectomancer.RateLimiter.init()
-      Ectomancer.RateLimiter.init()
-      assert :ets.info(:ectomancer_rate_limit) != :undefined
+    test "keeps a bucket after the process that used it is gone" do
+      check = fn -> Ectomancer.RateLimiter.check(max: 1, window_ms: 60_000, key: :survives) end
+
+      assert Task.await(Task.async(check)) == :ok
+      assert {:error, :rate_limited, _} = Task.await(Task.async(check))
+    end
+
+    test "forgets buckets that are full again, and only those" do
+      Ectomancer.RateLimiter.check(max: 1, window_ms: 1, key: :short)
+      Ectomancer.RateLimiter.check(max: 1, window_ms: 60_000, key: :long)
+      Ectomancer.RateLimiter.check(max: 1, window_ms: 0, key: :never_refills)
+      Process.sleep(5)
+
+      send(Ectomancer.RateLimiter.Table, :cleanup)
+      :sys.get_state(Ectomancer.RateLimiter.Table)
+
+      assert :ets.info(:ectomancer_rate_limit, :size) == 2
+
+      for {key, window_ms} <- [long: 60_000, never_refills: 0] do
+        assert {:error, :rate_limited, _} =
+                 Ectomancer.RateLimiter.check(max: 1, window_ms: window_ms, key: key)
+      end
     end
   end
 
@@ -67,6 +85,15 @@ defmodule Ectomancer.RateLimiterTest do
 
       # Bob still has tokens
       assert :ok = Ectomancer.RateLimiter.check(max: 1, window_ms: 60_000, key: :bob)
+    end
+
+    test "keys that contain wildcards of ETS patterns are separate buckets" do
+      check = &Ectomancer.RateLimiter.check(max: 1, window_ms: 60_000, key: &1)
+
+      for key <- [:_, :"$1", {:actor, :_}, {:actor, %{role: :admin}}] do
+        assert check.(key) == :ok
+        assert {:error, :rate_limited, _} = check.(key)
+      end
     end
 
     test "default key is :global" do

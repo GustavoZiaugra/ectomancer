@@ -118,6 +118,7 @@ if Code.ensure_loaded?(Ecto) do
           @moduledoc unquote(description)
           @tool_name unquote(tool_name)
           @action unquote(action)
+          @server unquote(__CALLER__.module)
 
           # Suppress compiler warnings about dead code when handler only returns {:ok, ...}
           @compile {:no_warn_unused, execute: 2}
@@ -142,30 +143,18 @@ if Code.ensure_loaded?(Ecto) do
           unquote(auth_clause)
 
           defp check_rate_limit(actor, frame) do
-            case Application.get_env(:ectomancer, :rate_limit) do
-              nil ->
+            case Ectomancer.RateLimiter.check_tool_call(@server, @tool_name, actor) do
+              :ok ->
                 :ok
 
-              config when is_list(config) ->
-                max = Keyword.get(config, :max, 100)
-                window_ms = Keyword.get(config, :window_ms, 60_000)
-                per_actor = Keyword.get(config, :per_actor, false)
+              {:error, :rate_limited, retry_after} ->
+                error = %Anubis.MCP.Error{
+                  code: -32_029,
+                  message: "Rate limited. Try again in #{retry_after}ms",
+                  data: %{retry_after_ms: retry_after}
+                }
 
-                key = if per_actor, do: {:actor, actor}, else: :global
-
-                case Ectomancer.RateLimiter.check(max: max, window_ms: window_ms, key: key) do
-                  :ok ->
-                    :ok
-
-                  {:error, :rate_limited, retry_after} ->
-                    error = %Anubis.MCP.Error{
-                      code: -32_029,
-                      message: "Rate limited. Try again in #{retry_after}ms",
-                      data: %{retry_after_ms: retry_after}
-                    }
-
-                    {:error, error, frame}
-                end
+                {:error, error, frame}
             end
           end
 
