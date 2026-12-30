@@ -10,6 +10,35 @@ defmodule Ectomancer.Installer.ConfigUpdaterTest do
     path
   end
 
+  describe "with the files of a new Phoenix project" do
+    defp phx_new(name) do
+      path = Path.join(temp_dir("test_phx_new"), name)
+      on_exit(fn -> File.rm_rf!(Path.dirname(path)) end)
+      File.cp!("test/fixtures/phx_new/#{name}.txt", path)
+      path
+    end
+
+    test "mix.exs stays valid, and gets the version that is running" do
+      path = phx_new("mix.exs")
+      assert {:ok, _} = ConfigUpdater.update_mix_exs(path)
+      assert {:ok, _} = path |> File.read!() |> Code.string_to_quoted()
+
+      [major, minor | _] =
+        :ectomancer |> Application.spec(:vsn) |> to_string() |> String.split(".")
+
+      assert File.read!(path) =~ ~s({:ectomancer, "~> #{major}.#{minor}"})
+    end
+
+    test "the route is added once, and not in the scope for development" do
+      for name <- ["router.ex", "router_without_mailer.ex"] do
+        path = phx_new(name)
+        assert {:ok, _} = ConfigUpdater.update_router_exs(path)
+        assert [before, _] = path |> File.read!() |> String.split("Ectomancer.Plug")
+        refute before =~ "dev_routes"
+      end
+    end
+  end
+
   describe "update_mix_exs/1" do
     test "adds ectomancer dependency to mix.exs" do
       path = temp_dir("test_mix")
