@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.0.6] - 2026-12-29
+
+### Fixed
+
+- Ectomancer now compiles in projects without Ecto or Plug. Both are optional,
+  but some modules used their structs unconditionally, so compilation failed when
+  either was missing. Projects with both, such as Phoenix apps with Ecto, were not
+  affected.
+- The README links to `ADOPTERS.md` on GitHub, so the link also works on Hex and
+  HexDocs.
+
+### Testing
+
+- CI installs Ectomancer in new projects with and without Ecto and Plug.
+
+No public API changes.
+
 ## [3.0.5] - 2026-12-29
 
 ### Security

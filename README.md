@@ -73,7 +73,7 @@ See [Installation](#installation) for the one-command installer and full setup.
 
 **Not for:** non-Elixir apps, teams that need a generic database MCP, or anyone looking for an unauthenticated public data API.
 
-Using Ectomancer? [Add yourself to ADOPTERS.md](ADOPTERS.md) — it helps other Phoenix developers see what is possible.
+Using Ectomancer? [Add yourself to ADOPTERS.md](https://github.com/GustavoZiaugra/ectomancer/blob/main/ADOPTERS.md) — it helps other Phoenix developers see what is possible.
 
 <details>
 <summary>Full feature list</summary>
@@ -800,7 +800,7 @@ service container.
 
 Zero compiler warnings, full Credo and Dialyzer compliance.
 
-Current version: **3.0.5**
+Current version: **3.0.6**
 
 ## License
 
