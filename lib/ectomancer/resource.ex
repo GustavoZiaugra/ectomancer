@@ -19,7 +19,8 @@ defmodule Ectomancer.Resource do
           mime_type "application/json"
 
           read fn _params, _actor ->
-            status = %{status: "healthy", uptime: System.uptime(), memory: :erlang.memory()}
+            {uptime_ms, _} = :erlang.statistics(:wall_clock)
+            status = %{status: "healthy", uptime_ms: uptime_ms, memory: :erlang.memory(:total)}
             {:ok, Jason.encode!(status)}
           end
         end
@@ -30,9 +31,12 @@ defmodule Ectomancer.Resource do
           uri "docs://{path}"
           mime_type "text/markdown"
 
-          read fn %{path: path}, _actor ->
-            case File.read("docs/\#{path}.md") do
-              {:ok, content} -> {:ok, content}
+          read fn %{"path" => path}, _actor ->
+            # The client chooses the path, so do not let it leave the directory
+            with {:ok, path} <- Path.safe_relative(path <> ".md"),
+                 {:ok, content} <- File.read(Path.join("docs", path)) do
+              {:ok, content}
+            else
               _ -> {:error, :not_found}
             end
           end
@@ -69,7 +73,8 @@ defmodule Ectomancer.Resource do
 
   URI templates follow RFC 6570 Level 1 syntax: `{variable}` placeholders in the
   URI path. When the LLM reads a resource by a concrete URI that matches the
-  template pattern, the extracted variables are passed as a map to the read handler.
+  template pattern, the extracted variables are passed as a map with string keys to the
+  read handler, for example `%{"path" => "readme"}` for `docs://{path}`.
 
   ## Return Values
 

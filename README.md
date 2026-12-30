@@ -93,7 +93,7 @@ Using Ectomancer? [Add yourself to ADOPTERS.md](https://github.com/GustavoZiaugr
 - **Rate limiting** — configurable token bucket per tool or globally
 - **Multi-repo support** — expose schemas from different repos simultaneously
 - **MCP Resources** — schemas auto-register at `ectomancer://schemas/{name}`, plus custom resources with URI templates, MIME types, and read handlers
-- **Browser playground** — zero-dep HTML client at `priv/ectomancer.html`, no build step
+- **Browser playground** — zero-dep HTML client at `priv/ectomancer.html`, no build step, [served by your app](#browser-playground)
 - **Oban integration** — optional bridge for inspecting queue depth and workers
 - **Interactive installer** — `mix ectomancer.setup` auto-discovers schemas and patches your project
 - **Igniter installer** — `mix igniter.install ectomancer` auto-configures Ectomancer with schema selection, config files, router routes, and supervision tree
@@ -179,8 +179,9 @@ defmodule MyApp.MCP do
     param :query, :string, required: true
     param :limit, :integer
 
-    handle fn %{"query" => q, "limit" => l}, _actor ->
-      {:ok, MyApp.Accounts.search_users(q, limit: l || 10)}
+    # Optional params that the client did not send are not in the map
+    handle fn %{"query" => q} = params, _actor ->
+      {:ok, MyApp.Accounts.search_users(q, limit: params["limit"] || 10)}
     end
   end
 
@@ -190,7 +191,8 @@ defmodule MyApp.MCP do
     mime_type "application/json"
 
     read fn _params, _actor ->
-      {:ok, Jason.encode!(%{status: "healthy", uptime: System.uptime()})}
+      {uptime_ms, _} = :erlang.statistics(:wall_clock)
+      {:ok, Jason.encode!(%{status: "healthy", uptime_ms: uptime_ms})}
     end
   end
 
@@ -227,21 +229,44 @@ children = [
 And mount in your router:
 
 ```elixir
-scope "/mcp" do
-  pipe_through :api
-  forward "/", Ectomancer.Plug, server: MyApp.MCP
+forward "/mcp", Ectomancer.Plug, server: MyApp.MCP
+```
+
+Do not send it through a pipeline with `plug :accepts, ["json"]`, such as the `:api`
+pipeline of a new Phoenix app. MCP clients open the stream for server notifications
+with `Accept: text/event-stream`, which that plug refuses with a 406.
+
+Finally, tell Ectomancer who is calling. Write a function that gets the `Plug.Conn` and
+returns the actor, or `{:error, reason}` to refuse the request:
+
+```elixir
+# lib/my_app/mcp_auth.ex
+defmodule MyApp.MCPAuth do
+  def actor(%Plug.Conn{} = conn) do
+    conn |> Ectomancer.Plug.extract_bearer_token() |> verify()
+  end
+
+  defp verify(nil), do: {:error, :unauthorized}
+
+  defp verify(token) do
+    case MyApp.Auth.verify_token(token) do
+      {:ok, user} -> user
+      _ -> {:error, :unauthorized}
+    end
+  end
 end
 ```
 
-Finally, configure actor extraction:
-
 ```elixir
+# config/config.exs
 config :ectomancer,
   repo: MyApp.Repo,
-  actor_from: fn conn ->
-    conn.assigns.current_user
-  end
+  actor_from: &MyApp.MCPAuth.actor/1
 ```
+
+Use a `&Module.function/1` capture, not `fn conn -> ... end`: `mix release` cannot store
+anonymous functions from `config/config.exs`, and your structs and `%Plug.Conn{}` are not
+available there yet.
 
 Done. Claude can now query your database through natural language at `/mcp`.
 
@@ -294,31 +319,43 @@ which Phoenix does not pass to transport callbacks):
 config :ectomancer, :ws_server, MyApp.MCP
 ```
 
-WebSocket actor extraction receives a map instead of a `Plug.Conn`:
+For a WebSocket connection, `actor_from` receives a map instead of a `Plug.Conn`. Add a
+clause for it to the module from [Manual setup](#option-c-manual-setup):
 
 ```elixir
-config :ectomancer,
-  actor_from: fn
-    %Plug.Conn{} = conn ->
-      # HTTP: standard Plug.Conn extraction
-      Ectomancer.Plug.extract_bearer_token(conn) |> MyApp.Auth.verify_token()
-
-    info when is_map(info) ->
-      # WebSocket: extract from query params or x_headers
-      case info.params["token"] do
-        nil ->
-          headers = info.connect_info[:x_headers] || []
-          {_, header_token} = List.keyfind(headers, "authorization", 0, {nil, nil})
-          String.replace_prefix(header_token || "", "Bearer ", "")
-          |> MyApp.Auth.verify_token()
-        token ->
-          MyApp.Auth.verify_token(token)
-      end
+defmodule MyApp.MCPAuth do
+  # HTTP
+  def actor(%Plug.Conn{} = conn) do
+    conn |> Ectomancer.Plug.extract_bearer_token() |> verify()
   end
+
+  # WebSocket: from the x-mcp-token header, or ?token= for clients that cannot set headers
+  def actor(%{params: params, connect_info: connect_info}) do
+    headers = Map.new(connect_info[:x_headers] || [])
+    verify(headers["x-mcp-token"] || params["token"])
+  end
+
+  defp verify(nil), do: {:error, :unauthorized}
+
+  defp verify(token) do
+    case MyApp.Auth.verify_token(token) do
+      {:ok, user} -> user
+      _ -> {:error, :unauthorized}
+    end
+  end
+end
 ```
+
+Phoenix only passes on headers whose names start with `x-`, so the `authorization` header
+is not available here.
 
 When `actor_from` returns `{:error, reason}`, HTTP requests get a 401 and WebSocket
 connections are refused with a 403.
+
+A request that takes longer than 30 seconds gets a JSON-RPC error, and the connection stays
+open. The tool is not stopped, and the next requests wait for it. Change the limit with
+`{MyApp.MCP, transport: {:streamable_http, start: true}, request_timeout: 60_000}` in your
+supervision tree. For HTTP, pass `request_timeout:` to `Ectomancer.Plug`.
 
 ### Multiple Transports
 
@@ -407,8 +444,11 @@ A global policy can have rules per action too. They apply to every tool with tha
 action: `authorize: [all: MyApp.Policies.GlobalPolicy, get: :public]` also makes `GET`
 routes and custom tools named `get_*` public.
 
-> The global policy does **not** cover custom resources and prompts. Give each
-> `resource` its own `authorize`. Prompts have no authorization.
+> The global policy does **not** cover resources and prompts. Give each custom
+> `resource` its own `authorize`. Prompts have no authorization. Every client that can
+> connect can read the resources at `ectomancer://schemas`, which describe the exposed
+> schemas: field names and types, associations and actions, but no rows. `expose` with
+> `resource: false` leaves a schema out.
 
 > When a policy returns a scope (`{:ok, :scoped, fun}`), the generated CRUD tools apply
 > it. Custom tools have to do it themselves: write the handler with three arguments,
@@ -554,14 +594,12 @@ paginated `list` response, so clients can see when a request was clamped.
 ### Actor extraction
 
 ```elixir
-config :ectomancer,
-  actor_from: fn conn ->
-    case Plug.Conn.get_req_header(conn, "authorization") do
-      ["Bearer " <> token] -> MyApp.Auth.verify_token(token)
-      _ -> {:error, :unauthorized}
-    end
-  end
+config :ectomancer, actor_from: &MyApp.MCPAuth.actor/1
 ```
+
+The function receives the `Plug.Conn` and returns the actor or `{:error, reason}`. See
+[Manual setup](#option-c-manual-setup) for an example, and [WebSocket](#websocket) for
+WebSocket connections.
 
 ### Rate limiting
 
@@ -848,6 +886,10 @@ end
 
 Prompts integrate with the MCP `prompts/list` and `prompts/get` protocol methods via `Anubis.Server.component/2`. Arguments support `required`, `default`, `description`, and `enum` constraints.
 
+MCP clients send prompt arguments as strings. They are cast to the declared type before
+`messages` is called, so `"30"` arrives as `30` for an `:integer`. A value that does not fit
+the type or the `enum` is refused.
+
 ## Pages
 
 | Path | Description |
@@ -855,7 +897,26 @@ Prompts integrate with the MCP `prompts/list` and `prompts/get` protocol methods
 | `/mcp` | MCP endpoint (Streamable HTTP) |
 | `/mcp/ws` | WebSocket endpoint (via Phoenix socket) |
 
-Open `priv/ectomancer.html` in a browser for a visual playground — browse tools, fill params, call them, and inspect results. No build step, no npm install, no dependencies.
+### Browser playground
+
+`priv/ectomancer.html` is a visual playground for the Streamable HTTP endpoint — browse tools, fill params, call them, and inspect results. No build step, no npm install, no dependencies.
+
+Serve it from your own app, because browsers do not let a page from another origin or from
+disk call your endpoint. In development, for example:
+
+```elixir
+# In lib/my_app_web/endpoint.ex, before the router
+if Application.compile_env(:my_app, :dev_routes) do
+  plug Plug.Static,
+    at: "/mcp-playground",
+    from: {:ectomancer, "priv"},
+    only: ["ectomancer.html"]
+end
+```
+
+Then open `http://localhost:4000/mcp-playground/ectomancer.html`, enter a bearer token if
+your `actor_from` needs one, and connect. The page is public, but tool calls go through your
+authorization like those of any other client.
 
 ## Documentation
 
