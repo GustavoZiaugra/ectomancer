@@ -16,6 +16,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   hide.
 - `upsert` tools answer `{"record": {...}, "status": "inserted"}`, or `"updated"`.
   `Ectomancer.Repo.upsert/3` still returns a tuple.
+- `create` and `upsert` tools have a parameter for a primary key that neither the schema
+  nor the database generates. `batch_create` no longer writes one that is declared with
+  `read_after_writes: true`, because the database generates it.
+- `upsert` does not change the primary key of an existing record.
+- The input schema of list parameters says what their items are.
 
 ### Fixed
 
@@ -57,6 +62,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Validation errors on `Ecto.Enum` and array fields and errors from
   `unsafe_validate_unique` name the field. They were `Tool execution failed`, or
   `internal_error` in a batch.
+- `batch_destroy`, `_in` filters and array fields accept numbers and booleans when the
+  field has that type, such as `ids: [1, 2]`. Only strings were accepted, which still
+  work.
+- `create`, `upsert` and `batch_create` work for schemas with a natural or composite
+  primary key.
 
 ### Documentation
 

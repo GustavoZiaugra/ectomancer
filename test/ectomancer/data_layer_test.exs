@@ -305,6 +305,34 @@ defmodule Ectomancer.DataLayerTest do
     )
   end
 
+  defmodule ListMCP do
+    use Ectomancer, name: "lists", version: "1.0.0"
+    expose(Basket, actions: [:list, :create, :batch_destroy], authorize: :none)
+    expose(Country, actions: [:batch_destroy], authorize: :none)
+  end
+
+  defmodule KeyMCP do
+    use Ectomancer, name: "keys", version: "1.0.0"
+
+    expose(Country,
+      actions: [:list, :create, :upsert, :batch_create],
+      authorize: :none,
+      conflict_target: :email
+    )
+
+    expose(Currency,
+      actions: [:list, :create, :upsert, :batch_create],
+      authorize: :none,
+      conflict_target: :email
+    )
+
+    expose(Currency, as: :hidden_key, actions: [:create], authorize: :none, only: [:name])
+    expose(Member, actions: [:create, :batch_create], authorize: :none)
+    expose(Token, actions: [:create], authorize: :none)
+    expose(Doc, actions: [:create, :upsert], authorize: :none, conflict_target: :title)
+    expose(Basket, actions: [:create], authorize: :none)
+  end
+
   defmodule EmbedMCP do
     use Ectomancer, name: "embeds", version: "1.0.0"
 
@@ -362,6 +390,10 @@ defmodule Ectomancer.DataLayerTest do
     end
   end
 
+  defp properties(server, tool) do
+    Module.concat([server, Tool, Macro.camelize(tool)]).input_schema()["properties"]
+  end
+
   describe "upsert" do
     test "returns the record and whether it was inserted or updated" do
       assert {:ok, %{"record" => record, "status" => "inserted"} = result} =
@@ -414,6 +446,117 @@ defmodule Ectomancer.DataLayerTest do
           deleted_at = row |> Map.fetch!(unquote(field)) |> to_string() |> String.slice(0, 10)
           assert deleted_at == Date.to_string(Date.utc_today())
         end
+      end
+    end
+  end
+
+  describe "lists" do
+    setup do
+      for amount <- [1.5, 2.5, 3.5], do: TestRepo.insert!(%Basket{amount: amount, nums: [1]})
+      :ok
+    end
+
+    test "accept the type of the field, and strings" do
+      for ids <- [[1, 2], ["1", "2"]] do
+        assert {:ok, [%{"id" => 1}, %{"id" => 2}]} =
+                 call(ListMCP, "list_baskets", %{"id_in" => ids})
+      end
+
+      for amounts <- [[1.5], ["1.5"]] do
+        assert {:ok, [%{"id" => 1}]} = call(ListMCP, "list_baskets", %{"amount_in" => amounts})
+      end
+
+      for nums <- [[4, 5], ["4", "5"]] do
+        assert {:ok, %{"nums" => [4, 5], "tags" => ["a"]}} =
+                 call(ListMCP, "create_basket", %{"nums" => nums, "tags" => ["a"]})
+      end
+
+      assert {:ok, %{"succeeded" => [_, _], "failed" => []}} =
+               call(ListMCP, "batch_destroy_baskets", %{"ids" => [1, "2"]})
+
+      assert {:error, %{code: -32_602}} =
+               call(ListMCP, "batch_destroy_baskets", %{"ids" => [true]})
+
+      assert {:error, %{code: -32_602}} = call(ListMCP, "create_basket", %{"tags" => [1]})
+    end
+
+    test "publish the type of their items" do
+      assert properties(ListMCP, "batch_destroy_baskets")["ids"] ==
+               %{"type" => "array", "items" => %{"type" => "integer"}}
+
+      list = properties(ListMCP, "list_baskets")
+      assert list["id_in"]["items"] == %{"type" => "integer"}
+      assert list["amount_in"]["items"] == %{"type" => "number"}
+      assert list["nums"]["items"] == %{"type" => "integer"}
+      assert list["tags"]["items"] == %{"type" => "string"}
+      ids = properties(ListMCP, "batch_destroy_countries")["ids"]
+      assert ids["items"] == %{"type" => "string"}
+    end
+  end
+
+  describe "a primary key that nothing generates" do
+    test "can be chosen on create, upsert and batch_create" do
+      for {one, many} <- [{"country", "countries"}, {"currency", "currencies"}] do
+        assert {:ok, %{"code" => "BR", "name" => "B"}} =
+                 call(KeyMCP, "create_#{one}", %{"code" => "BR", "name" => "B"})
+
+        assert {:ok, %{"record" => %{"code" => "LT"}, "status" => "inserted"}} =
+                 call(KeyMCP, "upsert_#{one}", %{"code" => "LT", "email" => "lt@x"})
+
+        records = [%{"code" => "PT", "name" => "P"}]
+
+        assert {:ok, %{"succeeded" => [%{"record" => %{"code" => "PT"}}]}} =
+                 call(KeyMCP, "batch_create_#{many}", %{"records" => records})
+
+        assert {:ok, rows} = call(KeyMCP, "list_#{many}", %{"order_by" => "code"})
+        assert Enum.map(rows, & &1["code"]) == ["BR", "LT", "PT"]
+      end
+    end
+
+    test "can have several fields" do
+      assert %{"org_id" => %{"type" => "integer"}, "user_id" => _, "role" => _} =
+               properties(KeyMCP, "create_member")
+
+      assert {:ok, %{"org_id" => 1, "user_id" => 2, "role" => "r"}} =
+               call(KeyMCP, "create_member", %{"org_id" => 1, "user_id" => 2, "role" => "r"})
+
+      records = [%{"org_id" => 1, "user_id" => 3}]
+
+      assert {:ok, %{"succeeded" => [_]}} =
+               call(KeyMCP, "batch_create_members", %{"records" => records})
+    end
+
+    test "is not changed when an upsert updates the record" do
+      for {name, schema} <- [{"country", Country}, {"currency", Currency}] do
+        TestRepo.insert!(struct(schema, code: "BR", email: "br@x"))
+        args = %{"code" => "XX", "email" => "br@x", "name" => "B"}
+
+        assert {:ok, %{"record" => %{"code" => "BR", "name" => "B"}, "status" => "updated"}} =
+                 call(KeyMCP, "upsert_#{name}", args)
+
+        assert [%{code: "BR"}] = TestRepo.all(schema)
+      end
+    end
+
+    test "is only offered when the client has to choose it" do
+      assert Map.has_key?(properties(KeyMCP, "create_country"), "code")
+      assert Map.has_key?(properties(KeyMCP, "upsert_country"), "code")
+      refute Map.has_key?(properties(KeyMCP, "create_doc"), "id")
+      refute Map.has_key?(properties(KeyMCP, "upsert_doc"), "id")
+      refute Map.has_key?(properties(KeyMCP, "create_token"), "id")
+      # `only:` without the key
+      refute Map.has_key?(properties(KeyMCP, "create_hidden_key"), "code")
+
+      assert {:error, error} =
+               call(KeyMCP, "create_hidden_key", %{"code" => "BR", "name" => "B"})
+
+      assert [%{field: "Base"}] = error.data.errors
+      assert TestRepo.all(Currency) == []
+    end
+
+    test "is not written when the schema generates it" do
+      for tool <- ["create_doc", "create_basket"] do
+        assert {:ok, %{"id" => 1}} = call(KeyMCP, tool, %{"id" => 50})
       end
     end
   end

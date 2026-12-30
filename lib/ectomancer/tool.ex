@@ -458,11 +458,16 @@ if Code.ensure_loaded?(Ecto) do
       if reject_unknown?, do: Map.put(schema, "additionalProperties", false), else: schema
     end
 
+    defp json_property_for_type(:list), do: json_property_for_type({:array, :string})
     defp json_property_for_type(type) when is_atom(type), do: %{"type" => type_to_json(type)}
 
     defp json_property_for_type({:array, inner}) do
       %{"type" => "array", "items" => json_property_for_type(inner)}
     end
+
+    # Published as the type, but strings are accepted too: list items had to be
+    # strings before, whatever the type of the field was. Ecto casts them.
+    defp json_property_for_type({:or_string, type}), do: json_property_for_type(type)
 
     defp type_to_peri(:string), do: :string
     defp type_to_peri(:integer), do: :integer
@@ -472,6 +477,7 @@ if Code.ensure_loaded?(Ecto) do
     defp type_to_peri(:list), do: {:list, :string}
     defp type_to_peri(:map), do: :map
     defp type_to_peri({:array, inner}), do: {:list, type_to_peri(inner)}
+    defp type_to_peri({:or_string, type}), do: {:either, {type_to_peri(type), :string}}
     defp type_to_peri(_), do: :string
 
     defp type_to_json(:string), do: "string"
@@ -479,7 +485,6 @@ if Code.ensure_loaded?(Ecto) do
     defp type_to_json(:float), do: "number"
     defp type_to_json(:decimal), do: "number"
     defp type_to_json(:boolean), do: "boolean"
-    defp type_to_json(:list), do: "array"
     defp type_to_json(:map), do: "object"
     defp type_to_json(_), do: "string"
 

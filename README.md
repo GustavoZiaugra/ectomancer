@@ -771,6 +771,24 @@ that the operator does not support, returns an error instead of unfiltered rows.
 When a field has a name that ends like an operator, such as `logged_in`, the exact
 field name is used first.
 
+## Primary keys
+
+`create` and `upsert` tools have no parameter for a primary key that is generated, by the
+schema or by the database (`read_after_writes: true`). Any other key has to come from the
+client, so it is a parameter like the other fields:
+
+```elixir
+@primary_key {:code, :string, autogenerate: false}
+schema "countries" do
+  field :name, :string
+end
+
+# create_country {"code": "BR", "name": "Brazil"}
+```
+
+This includes each field of a composite key. When the schema has a `changeset/2`, it needs
+to cast the key too. With `only:`, name the key in the list.
+
 ## Batch operations
 
 Perform multi-record mutations in a single transactional call:

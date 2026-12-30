@@ -379,7 +379,10 @@ if Code.ensure_loaded?(Ecto) do
       conflict_fields = List.wrap(conflict_target)
       pk_fields = SchemaIntrospection.analyze(schema_module).primary_key
 
-      update_attrs = resolve_upsert_update_attrs(attrs, on_conflict, conflict_fields)
+      update_attrs =
+        attrs
+        |> resolve_upsert_update_attrs(on_conflict, conflict_fields)
+        |> Map.drop(pk_fields)
 
       sd_field = SchemaIntrospection.soft_delete_field(schema_module)
 
@@ -642,7 +645,7 @@ if Code.ensure_loaded?(Ecto) do
     end
 
     defp build_create_changeset(schema_module, struct, attrs) do
-      changeset_for(schema_module, struct, attrs, writable_fields(schema_module))
+      changeset_for(schema_module, struct, attrs, insertable_fields(schema_module))
     end
 
     defp perform_batch_destroy(repo, schema_module, raw_item, opts) do
@@ -1060,6 +1063,10 @@ if Code.ensure_loaded?(Ecto) do
       end)
     end
 
+    defp insertable_fields(schema_module) do
+      writable_fields(schema_module) ++ SchemaIntrospection.chosen_primary_key(schema_module)
+    end
+
     defp changeset_for(schema_module, struct, attrs, writable_fields) do
       if function_exported?(schema_module, :changeset, 2) do
         schema_module.changeset(struct, attrs)
@@ -1154,7 +1161,7 @@ if Code.ensure_loaded?(Ecto) do
     defp create_with_associations(repo, schema_module, struct, attrs, associations, scope) do
       assoc_config_fields = Enum.map(associations, & &1.field)
       {assoc_attrs, record_attrs} = Map.split(attrs, assoc_config_fields)
-      writable = writable_fields(schema_module)
+      writable = insertable_fields(schema_module)
 
       repo.transaction(fn ->
         run_create_with_associations(
