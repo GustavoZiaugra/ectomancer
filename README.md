@@ -369,7 +369,8 @@ Three strategies, choose what fits:
 | **None** | `authorize :none` | Public endpoints |
 
 An authorization option that Ectomancer does not understand, such as a misspelled
-key, raises at compile time.
+key, raises at compile time. So do two rules for the same thing, such as two
+`authorize` in one tool.
 
 Functions and policy modules receive the actor and the action. For `expose` this is
 the exposed action (`:list`, `:get`, `:create`, `:destroy`, ...), for `expose_routes`

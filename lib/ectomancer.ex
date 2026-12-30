@@ -89,7 +89,8 @@ defmodule Ectomancer do
 
   This applies to schemas, custom tools, routes and Oban tools. It does not apply to
   custom resources and prompts: give each resource its own `authorize`. Prompts have
-  no authorization.
+  no authorization. Anubis components that you write and register yourself have to
+  check the actor themselves.
 
   ### Public Access
       authorize :none
@@ -251,7 +252,7 @@ defmodule Ectomancer do
   @doc false
   defmacro __using__(opts) do
     global_auth =
-      opts |> Keyword.get(:authorize) |> Ectomancer.Authorization.expand_aliases(__CALLER__)
+      opts |> Ectomancer.Authorization.expand_option(__CALLER__) |> Keyword.get(:authorize)
 
     # Raises for options it does not understand, also when no tool uses them
     Ectomancer.Authorization.parse_server_config(global_auth)

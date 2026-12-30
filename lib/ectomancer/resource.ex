@@ -273,12 +273,7 @@ defmodule Ectomancer.Resource do
   end
 
   defp parse_resource_block(block, env) do
-    # The block may contain nested __block__ structures
-    items =
-      case block do
-        {:__block__, _, inner_items} -> flatten_block_items(inner_items)
-        single -> [single]
-      end
+    items = Authorization.block_items(block, [:description, :uri, :mime_type, :read], env)
 
     Enum.reduce(
       items,

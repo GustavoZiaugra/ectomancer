@@ -22,6 +22,20 @@ defmodule Ectomancer.PolicyModuleTest do
     end
   end
 
+  # Macros of an app that shorten its rules
+  defmodule Guards do
+    defmacro admins_only do
+      quote do: authorize(with: Ectomancer.PolicyModuleTest.AdminPolicy)
+    end
+
+    defmacro described_admins_only(text) do
+      quote do
+        description(unquote(text))
+        admins_only()
+      end
+    end
+  end
+
   defmodule Person do
     use Ecto.Schema
 
@@ -88,6 +102,29 @@ defmodule Ectomancer.PolicyModuleTest do
       assert_admin_only(server, "Nested")
     end
 
+    test "a rule that comes from a macro of the app" do
+      server =
+        compile("""
+          tool :local do
+            admins_only()
+            handle fn _params, _actor -> {:ok, "protected"} end
+          end
+
+          tool :remote do
+            Guards.admins_only()
+            handle fn _params, _actor -> {:ok, "protected"} end
+          end
+
+          tool :nested do
+            described_admins_only "Several lines"
+            handle fn _params, _actor -> {:ok, "protected"} end
+          end
+        """)
+
+      for tool <- ~w(Local Remote Nested), do: assert_admin_only(server, tool)
+      assert Module.concat(server, "Tool.Nested").description() == "Several lines"
+    end
+
     test "is refused over HTTP" do
       server =
         compile("""
@@ -113,7 +150,46 @@ defmodule Ectomancer.PolicyModuleTest do
     end
   end
 
+  test "a denial with a reason that is not text is still an authorization error" do
+    server =
+      compile("""
+        tool :t do
+          authorize fn _actor, _action -> {:error, {:forbidden, %{secret: "details"}}} end
+          handle fn _params, _actor -> {:ok, "protected"} end
+        end
+
+        resource :r do
+          uri "a://b"
+          authorize fn _actor, _action -> {:error, %{secret: "details"}} end
+          read fn _params, _actor -> {:ok, "protected"} end
+        end
+      """)
+
+    assert {:error, %{code: -32_001} = error, _} = call(server, "T", :admin, %{})
+    refute error.message =~ "details"
+
+    assert {:error, %{code: -32_001} = error, _} =
+             Module.concat(server, "Resource.R").read(%{}, frame(:admin))
+
+    refute error.message =~ "details"
+  end
+
   describe "resource" do
+    test "a rule that comes from a macro of the app" do
+      server =
+        compile("""
+          resource :metrics do
+            uri "admin://metrics"
+            admins_only()
+            read fn _params, _actor -> {:ok, "protected"} end
+          end
+        """)
+
+      resource = Module.concat(server, "Resource.Metrics")
+      assert {:error, %{code: -32_001}, _} = resource.read(%{}, frame(:user))
+      assert {:reply, _, _} = resource.read(%{}, frame(:admin))
+    end
+
     test "authorize with: Policy" do
       server =
         compile("""
@@ -256,10 +332,30 @@ defmodule Ectomancer.PolicyModuleTest do
           {"tool: not a policy", "tool :t do authorize with: :admin_only end"},
           {"tool: a rule inside a condition",
            "tool :t do if true do authorize with: AdminPolicy end end"},
+          {"tool: two rules",
+           "tool :t do authorize with: AdminPolicy; authorize fn _, _ -> true end end"},
+          {"tool: a rule and an opt-out",
+           "tool :t do authorize with: AdminPolicy; authorize :none end"},
+          {"tool: two rules, one from a macro", "tool :t do admins_only(); authorize :none end"},
+          {"tool: misspelled authorize", "tool :t do authorise with: AdminPolicy end"},
+          {"outside of a tool", "authorize with: AdminPolicy"},
+          {"resource: two rules",
+           ~s(resource :r do uri "a://b"; authorize with: AdminPolicy; authorize :none end)},
+          {"resource: misspelled authorize",
+           ~s(resource :r do uri "a://b"; authorized with: AdminPolicy end)},
           {"resource: empty list", ~s(resource :r do uri "a://b"; authorize [] end)},
           {"resource: unknown option",
            ~s(resource :r do uri "a://b"; authorize wth: AdminPolicy end)},
           {"prompt", "prompt :p do authorize with: AdminPolicy end"},
+          {"prompt: a rule from a macro", "prompt :p do admins_only() end"},
+          {"expose: misspelled authorize", "expose Person, authorise: AdminPolicy"},
+          {"expose: authorize twice", "expose Person, authorize: :none, authorize: AdminPolicy"},
+          {"expose: two rules for an action",
+           "expose Person, authorize: [list: AdminPolicy, list: :none]"},
+          {"expose_routes: misspelled authorize",
+           ~s(expose_routes Router, methods: ["GET"], authorization: AdminPolicy)},
+          {"expose_oban_jobs: misspelled authorize",
+           "expose_oban_jobs authorise: AdminPolicy, authorize: :none"},
           {"expose: misspelled option", "expose Person, authorize: [wth: AdminPolicy]"},
           {"expose: unknown action", "expose Person, authorize: [lst: AdminPolicy]"},
           {"expose: list of modules", "expose Person, authorize: [AdminPolicy]"},
@@ -285,6 +381,12 @@ defmodule Ectomancer.PolicyModuleTest do
         end
       end
     end
+
+    test "use Ectomancer, with authorize misspelled or given twice" do
+      for options <- ["authorise: AdminPolicy", "authorize: :none, authorize: AdminPolicy"] do
+        assert_raise ArgumentError, ~r/authoriz/i, fn -> compile("", options) end
+      end
+    end
   end
 
   # Compiles a server with the given body and `use Ectomancer` options.
@@ -294,8 +396,9 @@ defmodule Ectomancer.PolicyModuleTest do
 
     Code.eval_string("""
     defmodule #{inspect(server)} do
-      alias Ectomancer.PolicyModuleTest.{AdminPolicy, Person, Router}
+      alias Ectomancer.PolicyModuleTest.{AdminPolicy, Guards, Person, Router}
       _ = {AdminPolicy, Person, Router}
+      import Guards, warn: false
       use Ectomancer, name: "policy-test", #{use_options}
       #{body}
     end

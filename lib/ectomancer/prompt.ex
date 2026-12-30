@@ -112,7 +112,7 @@ defmodule Ectomancer.Prompt do
   defmacro prompt(name, do: block) do
     prompt_name_str = to_string(name)
 
-    {description, arguments, messages_ast} = parse_prompt_block(block)
+    {description, arguments, messages_ast} = parse_prompt_block(block, __CALLER__)
 
     quote do
       prompt_module_name =
@@ -232,12 +232,9 @@ defmodule Ectomancer.Prompt do
     end
   end
 
-  defp parse_prompt_block(block) do
+  defp parse_prompt_block(block, env) do
     items =
-      case block do
-        {:__block__, _, inner_items} -> flatten_block_items(inner_items)
-        single -> [single]
-      end
+      Ectomancer.Authorization.block_items(block, [:description, :argument, :messages], env)
 
     Enum.reduce(
       items,

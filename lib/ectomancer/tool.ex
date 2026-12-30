@@ -330,12 +330,10 @@ if Code.ensure_loaded?(Ecto) do
       end
     end
 
+    @block_items [:description, :param, :handle, :__generated_tool__]
+
     defp parse_tool_block(block, env) do
-      items =
-        case block do
-          {:__block__, _, inner_items} -> flatten_block_items(inner_items)
-          single -> [single]
-        end
+      items = Authorization.block_items(block, @block_items, env)
 
       tool = %{
         description: "",
@@ -384,14 +382,6 @@ if Code.ensure_loaded?(Ecto) do
 
     defp parse_auth(handler, env) do
       handler |> Authorization.expand_aliases(env) |> Authorization.parse_handler()
-    end
-
-    @doc false
-    def flatten_block_items(items) do
-      Enum.flat_map(items, fn
-        {:__block__, _, inner} -> flatten_block_items(inner)
-        other -> [other]
-      end)
     end
 
     defp build_peri_schema(params) do
@@ -446,7 +436,8 @@ if Code.ensure_loaded?(Ecto) do
     defp extract_opts([opts | _]), do: opts
 
     @doc """
-    Defines authorization for a tool.
+    Defines authorization for a tool. Only valid directly inside a `tool/2` or
+    `resource/2` block, once.
 
     ## Examples
 
@@ -462,9 +453,11 @@ if Code.ensure_loaded?(Ecto) do
         authorize :none
     """
     defmacro authorize(handler) do
-      quote do
-        authorize(unquote(handler))
-      end
+      # tool/2 and resource/2 read the rules in their block without expanding them
+      raise ArgumentError,
+            "Invalid authorization: `authorize #{Macro.to_string(handler)}` is not directly " <>
+              "inside a tool or resource block. For a rule for the whole server, write " <>
+              "`use Ectomancer, authorize: ...`"
     end
 
     @action_words %{
@@ -490,7 +483,8 @@ if Code.ensure_loaded?(Ecto) do
 
     # `delete_user` is :destroy, but `getaway` is not :get
     defp tool_action_from_name(tool_name) do
-      name = String.downcase(tool_name)
+      # `delete-user` and `deleteUser` start with the same word as `delete_user`
+      name = tool_name |> Macro.underscore() |> String.replace(~r/[^a-z0-9]+/, "_")
 
       Enum.find_value(@action_words, :execute, fn {word, action} ->
         if name == word or String.starts_with?(name, word <> "_"), do: action
