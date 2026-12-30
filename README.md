@@ -884,7 +884,7 @@ service container.
 
 Zero compiler warnings, full Credo and Dialyzer compliance.
 
-Current version: **3.0.6**
+Current version: **3.1.0**
 
 ## License
 
