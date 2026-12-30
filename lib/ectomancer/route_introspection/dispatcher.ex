@@ -62,7 +62,8 @@ if Code.ensure_loaded?(Plug) do
     Calls the router in its own process and returns the response it sent.
 
     The process keeps messages and process state left by the application (locale,
-    tenant, CSRF token) away from the MCP session, which serves later calls.
+    tenant, CSRF token) away from the MCP session, which serves later calls. It ends
+    with the caller, which Anubis stops when the client cancels the call.
     """
     @spec dispatch(Plug.Conn.t(), module()) ::
             {:ok, response()} | :not_sent | {:crash, atom(), term(), Exception.stacktrace()}
@@ -74,6 +75,7 @@ if Code.ensure_loaded?(Plug) do
       {pid, monitor} =
         spawn_monitor(fn ->
           Process.put(:"$callers", callers)
+          stop_with(parent)
           send(parent, {tag, run(conn, router)})
         end)
 
@@ -87,8 +89,23 @@ if Code.ensure_loaded?(Plug) do
       end
     end
 
+    # Not a link, because a crash of the application must not stop the caller
+    defp stop_with(parent) do
+      request = self()
+
+      spawn(fn ->
+        request_monitor = Process.monitor(request)
+        parent_monitor = Process.monitor(parent)
+
+        receive do
+          {:DOWN, ^request_monitor, :process, _pid, _reason} -> :ok
+          {:DOWN, ^parent_monitor, :process, _pid, _reason} -> Process.exit(request, :kill)
+        end
+      end)
+    end
+
     defp run(conn, router) do
-      router.call(conn, router.init([]))
+      conn |> router.call(router.init([])) |> send_prepared()
 
       case Process.get(@response) do
         nil -> :not_sent
@@ -97,6 +114,10 @@ if Code.ensure_loaded?(Plug) do
     catch
       kind, reason -> crash_result(unwrap(kind, reason, __STACKTRACE__), Process.get(@response))
     end
+
+    # Web servers send a response that was set with resp/3 but not sent
+    defp send_prepared(%Plug.Conn{state: :set} = conn), do: Plug.Conn.send_resp(conn)
+    defp send_prepared(result), do: result
 
     defp unwrap(_kind, %Plug.Conn.WrapperError{} = error, _stack),
       do: {error.kind, error.reason, error.stack}

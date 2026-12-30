@@ -83,6 +83,12 @@ your server.
 - A route tool only runs its own route. Path parameters are percent-encoded, and
   values that are empty, contain `.` or `..` segments, or lead to another route are
   refused.
+- Route tools refuse the call when the policy returns a row scope
+  (`{:ok, :scoped, fun}`). A route cannot apply the scope, and it used to be ignored.
+  Pass `expose_routes` its own `authorize:` for routes whose controller limits the
+  rows itself.
+- `expose_routes` requires authorization for routes with custom HTTP methods too, such
+  as `match :purge`. Only `GET`, `HEAD` and `OPTIONS` routes compile without it.
 
 ### Changed
 
@@ -137,6 +143,8 @@ your server.
   router.
 - Glob parameters (`*path`) reach the controller as a list of segments, and the
   request path contains the values of all parameters.
+- `expose_routes` compiles with routes that contain an escaped colon, such as
+  `/books\\:batchGet`. The tool is named `get_books_batchGet`.
 - `expose_routes` warns when a route tool replaces another tool of the same server.
 - `Ectomancer.Plug.WebSocket` answers messages it cannot accept with JSON-RPC
   errors that carry the request `id`: `-32601` for an unknown method, `-32600` for

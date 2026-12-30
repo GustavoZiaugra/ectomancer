@@ -115,6 +115,7 @@ defmodule Ectomancer.RouteDispatchTest do
     def not_a_conn(_conn, _params), do: %{leak: "internal state"}
     def unsent(conn, _params), do: put_status(conn, 200)
     def halted(conn, _params), do: halt(conn)
+    def prepared(conn, _params), do: resp(conn, 202, "queued")
     def crash(_conn, _params), do: raise("internal detail")
     def no_match(conn, %{"never" => _}), do: text(conn, "ok")
     def linked_crash(_conn, _params), do: Process.exit(self(), :kill)
@@ -139,6 +140,12 @@ defmodule Ectomancer.RouteDispatchTest do
           {:error, :closed} -> {:halt, conn}
         end
       end)
+    end
+
+    def slow(conn, _params) do
+      send(Ectomancer.RouteDispatchTest, {:slow_started, self()})
+      Process.sleep(:infinity)
+      text(conn, "never")
     end
 
     def remember(conn, _params) do
@@ -183,6 +190,15 @@ defmodule Ectomancer.RouteDispatchTest do
       get("/secret", SecretController, :index)
     end
 
+    pipeline :password do
+      plug(:check_password)
+    end
+
+    scope "/basic" do
+      pipe_through(:password)
+      get("/secret", SecretController, :index)
+    end
+
     scope "/api" do
       pipe_through(:api)
 
@@ -205,7 +221,7 @@ defmodule Ectomancer.RouteDispatchTest do
 
       for action <-
             ~w(moved missing gone not_a_conn unsent halted crash no_match linked_crash empty
-               sent_file large binary chunked endless remember)a do
+               sent_file large binary chunked endless remember slow prepared)a do
         get("/#{action}", EchoController, action)
       end
     end
@@ -213,6 +229,9 @@ defmodule Ectomancer.RouteDispatchTest do
     scope "/tenant", host: "tenant." do
       get("/home", EchoController, :me)
     end
+
+    defp check_password(conn, _opts),
+      do: Plug.BasicAuth.basic_auth(conn, username: "u", password: "p")
   end
 
   defmodule Server do
@@ -283,6 +302,12 @@ defmodule Ectomancer.RouteDispatchTest do
       assert_received :secret_ran
     end
 
+    test "a refusal that the web server has to send is reported" do
+      # Plug.BasicAuth sets the response and halts, without sending it
+      assert {:tool_error, "Status: 401\n\nUnauthorized"} = call("get_basic_secret")
+      refute_received :secret_ran
+    end
+
     test "tool arguments cannot set the actor, the host, the method or headers" do
       attempt = %{
         "ectomancer_actor" => %{"role" => "admin"},
@@ -314,6 +339,39 @@ defmodule Ectomancer.RouteDispatchTest do
 
     test "a route of another host is refused" do
       assert {:tool_error, _} = call("get_tenant_home")
+    end
+
+    test "a policy that limits rows refuses the call, because a route cannot apply the limit" do
+      defmodule ScopedPolicy do
+        def authorize(_actor, _action), do: {:ok, :scoped, fn query -> query end}
+      end
+
+      defmodule ScopedServer do
+        use Ectomancer,
+          name: "scoped",
+          authorize: fn actor, action -> ScopedPolicy.authorize(actor, action) end
+
+        expose_routes(Router, only: ["/api/vault/:id"])
+      end
+
+      for name <- ["get_api_vault", "delete_api_vault"] do
+        assert {:tool_error, message} =
+                 call(name, %{"id" => "1"}, server: ScopedServer, actor: actor(:admin))
+
+        assert message =~ "row"
+        refute_received {:action_ran, _}
+      end
+    end
+
+    test "the action stops when the call is cancelled" do
+      {caller, monitor} = spawn_monitor(fn -> call("get_api_slow") end)
+      assert_receive {:slow_started, action}
+      action_monitor = Process.monitor(action)
+
+      # Anubis ends the process of a cancelled call
+      Process.exit(caller, :shutdown)
+      assert_receive {:DOWN, ^monitor, :process, _, :shutdown}
+      assert_receive {:DOWN, ^action_monitor, :process, _, _}
     end
 
     test "calls do not share process state" do
@@ -471,6 +529,10 @@ defmodule Ectomancer.RouteDispatchTest do
       assert {:ok, "Status: 200\n\n<h1>hello</h1>"} = call("get_root")
     end
 
+    test "a response that the action set but did not send is sent" do
+      assert {:ok, "Status: 202\n\nqueued"} = call("get_api_prepared")
+    end
+
     test "redirects report where they lead" do
       assert {:ok, "Status: 302\nLocation: /elsewhere\n\n" <> _} = call("get_api_moved")
     end
@@ -555,6 +617,59 @@ defmodule Ectomancer.RouteDispatchTest do
       end
 
       assert ["get_items"] = Enum.map(MountedServer.__components__(:tool), & &1.name)
+    end
+
+    test "every method that can change data needs authorization" do
+      defmodule VerbRouter do
+        use Phoenix.Router, helpers: false
+        match(:purge, "/cache", EchoController, :echo)
+        match(:head, "/status", EchoController, :echo)
+        match(:options, "/status", EchoController, :echo)
+      end
+
+      assert_raise ArgumentError, ~r"HTTP PURGE /cache", fn ->
+        defmodule OpenVerbServer do
+          use Ectomancer, name: "open-verbs"
+          expose_routes(VerbRouter)
+        end
+      end
+
+      defmodule ReadVerbServer do
+        use Ectomancer, name: "read-verbs"
+        expose_routes(VerbRouter, except: ["/cache"])
+      end
+
+      defmodule ClosedVerbServer do
+        use Ectomancer, name: "closed-verbs"
+        expose_routes(VerbRouter, authorize: fn actor, _action -> actor != nil end)
+      end
+
+      assert length(ReadVerbServer.__components__(:tool)) == 2
+      assert length(ClosedVerbServer.__components__(:tool)) == 3
+    end
+
+    test "a route with an escaped colon is a static route" do
+      defmodule EscapedRouter do
+        use Phoenix.Router, helpers: false
+        get("/books\\:batchGet", EchoController, :echo)
+        get("/books/:id/pages\\:count", EchoController, :echo)
+      end
+
+      defmodule EscapedServer do
+        use Ectomancer, name: "escaped"
+        expose_routes(EscapedRouter)
+      end
+
+      assert {:ok, "Status: 200\n\n" <> body} =
+               call("get_books_batchGet", %{}, server: EscapedServer)
+
+      assert %{"request_path" => "/books%3AbatchGet", "params" => params} = Jason.decode!(body)
+      assert params == %{}
+
+      assert {:ok, "Status: 200\n\n" <> body} =
+               call("get_books_pages_count", %{"id" => "1"}, server: EscapedServer)
+
+      assert %{"path_params" => %{"id" => "1"}} = Jason.decode!(body)
     end
 
     test "every route gets its own tool" do
