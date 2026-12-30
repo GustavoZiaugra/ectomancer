@@ -28,6 +28,9 @@ defmodule Ectomancer.Installer.PhoenixProjectTest do
 
     assert output =~ "Setup complete!"
     assert Project.read!(project, "mix.exs") =~ "{:ectomancer, "
+
+    child = Project.fill("{MODULE.MCP, transport: {:streamable_http, start: true}}", project)
+    assert Project.read!(project, "lib/APP/application.ex") =~ child
     assert ["get_user", "list_users"] = tools(project)
 
     before = Project.snapshot(project)
@@ -49,6 +52,39 @@ defmodule Ectomancer.Installer.PhoenixProjectTest do
     installed = Project.snapshot(project)
     Project.run(project, "1\n\n1\n", fn -> Install.run(["--yes"]) end)
     assert Project.snapshot(project) == installed
+  end
+
+  test "teardown removes a route with options, and keeps the router valid" do
+    route = "  # Ectomancer MCP\n  forward \"/mcp\", Ectomancer.Plug, server: MODULE.MCP\n"
+    router = "defmodule MODULEWeb.Router do\n  use Phoenix.Router\n\n#{route}end\n"
+    code = teardown_with_server("lib/APP_web/router.ex", router)
+    assert {:ok, _} = Code.string_to_quoted(code), code
+    refute code =~ "MCP"
+  end
+
+  test "teardown removes the supervisor child, so that the application can start" do
+    application = """
+    defmodule MODULE.Application do
+      use Application
+
+      def start(_type, _args) do
+        children = [MODULE.Repo, {MODULE.MCP, [transport: {:streamable_http, start: true}]}]
+        Supervisor.start_link(children, strategy: :one_for_one)
+      end
+    end
+    """
+
+    code = teardown_with_server("lib/APP/application.ex", application)
+    assert {:ok, _} = Code.string_to_quoted(code), code
+    refute code =~ "MCP"
+  end
+
+  defp teardown_with_server(path, content) do
+    server = ~s(defmodule MODULE.MCP do\n  use Ectomancer, name: "a"\nend\n)
+    project = Project.create!(%{"lib/APP/mcp.ex" => server, path => content})
+    Project.run(project, "y\n", fn -> Teardown.run([]) end)
+    refute File.exists?(Project.path(project, "lib/APP/mcp.ex"))
+    Project.read!(project, path)
   end
 
   test "teardown restores the project" do
