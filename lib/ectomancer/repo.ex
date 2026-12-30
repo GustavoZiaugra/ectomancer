@@ -676,9 +676,9 @@ if Code.ensure_loaded?(Ecto) do
 
           result =
             if sd_field do
-              now = NaiveDateTime.utc_now() |> NaiveDateTime.truncate(:second)
-              changeset = Ecto.Changeset.change(record, %{sd_field => now})
-              repo.update(changeset, mode: :savepoint)
+              schema_module
+              |> soft_delete_changeset(record, sd_field)
+              |> repo.update(mode: :savepoint)
             else
               repo.delete(record, mode: :savepoint)
             end
@@ -966,16 +966,23 @@ if Code.ensure_loaded?(Ecto) do
       sd_field = SchemaIntrospection.soft_delete_field(schema_module)
 
       if sd_field do
-        perform_soft_delete(repo, record, sd_field)
+        schema_module |> soft_delete_changeset(record, sd_field) |> repo.update()
       else
         repo.delete(record)
       end
     end
 
-    defp perform_soft_delete(repo, record, sd_field) do
-      now = NaiveDateTime.utc_now() |> NaiveDateTime.truncate(:second)
-      changeset = Ecto.Changeset.change(record, %{sd_field => now})
-      repo.update(changeset)
+    # Ecto refuses a value whose struct or precision does not match the field.
+    defp soft_delete_changeset(schema_module, record, sd_field) do
+      now =
+        case schema_module.__schema__(:type, sd_field) do
+          :utc_datetime -> DateTime.utc_now(:second)
+          :utc_datetime_usec -> DateTime.utc_now()
+          :naive_datetime -> NaiveDateTime.utc_now(:second)
+          :naive_datetime_usec -> NaiveDateTime.utc_now()
+        end
+
+      Ecto.Changeset.change(record, %{sd_field => now})
     end
 
     defp perform_restore(repo, record, sd_field) do

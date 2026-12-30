@@ -249,17 +249,33 @@ if Code.ensure_loaded?(Ecto) do
       quote(do: :ok)
     end
 
+    # The tuple from `Ectomancer.Repo.upsert/3` has no JSON form. The field rules apply
+    # to the record in it, so they come first: the schema can have a field that is
+    # called `record` or `status` too.
+    defp result_expr(:upsert) do
+      quote do
+        {record, status} = data
+        %{record: record, status: status}
+      end
+    end
+
+    defp result_expr(_action), do: quote(do: data)
+
     # Binds `access`, which the handlers above pass to the repo, and applies the same
     # rules to the result and to errors. Every generated tool goes through here.
     @doc false
-    def wrap_with_field_access(base_handler, config) do
+    def wrap_with_field_access(base_handler, action, config) do
       quote do
         fn params, actor, scope ->
           access = unquote(access_expr(config))
 
           case unquote(base_handler).(params, actor, scope) do
-            {:ok, data} -> {:ok, Ectomancer.FieldAccess.redact(access, data)}
-            {:error, reason} -> {:error, Ectomancer.FieldAccess.redact_error(access, reason)}
+            {:ok, data} ->
+              data = Ectomancer.FieldAccess.redact(access, data)
+              {:ok, unquote(result_expr(action))}
+
+            {:error, reason} ->
+              {:error, Ectomancer.FieldAccess.redact_error(access, reason)}
           end
         end
       end

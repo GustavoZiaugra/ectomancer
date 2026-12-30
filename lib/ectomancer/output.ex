@@ -36,7 +36,8 @@ defmodule Ectomancer.Output do
   - `Ecto.Association.NotLoaded` becomes `null`.
   - `Date`/`Time`/`NaiveDateTime`/`DateTime` become ISO-8601 strings.
   - `Decimal` becomes a string.
-  - Plain binaries are returned verbatim (not quoted).
+  - Binaries that are not valid UTF-8 become Base64 strings.
+  - Other plain binaries are returned verbatim (not quoted).
   """
   @spec encode!(term()) :: String.t()
   def encode!(data) do
@@ -95,6 +96,11 @@ defmodule Ectomancer.Output do
 
   defp to_json_value(map) when is_map(map) do
     Map.new(map, fn {key, value} -> {key_to_string(key), to_json_value(value)} end)
+  end
+
+  # JSON has no way to write other bytes, such as an image in a `:binary` field.
+  defp to_json_value(value) when is_binary(value) do
+    if String.valid?(value), do: value, else: Base.encode64(value)
   end
 
   defp to_json_value(value), do: value

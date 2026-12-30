@@ -128,25 +128,32 @@ if Code.ensure_loaded?(Ecto) do
 
     defp apply_filter(query, field, :contains, value) do
       pattern = "%#{sanitize_like(value)}%"
-      where(query, [r], like(field(r, ^field), ^pattern))
+      where(query, [r], fragment("? LIKE ? ESCAPE '!'", field(r, ^field), ^pattern))
     end
 
+    # Some databases only change the case of ASCII letters, so the pattern is
+    # compared both as they lowercase it and as Elixir does.
     defp apply_filter(query, field, :icontains, value) do
-      pattern = "%#{sanitize_like(value)}%" |> String.downcase()
-      where(query, [r], like(fragment("LOWER(?)", field(r, ^field)), ^pattern))
+      pattern = "%#{sanitize_like(value)}%"
+      lowercase = String.downcase(pattern)
+
+      where(
+        query,
+        [r],
+        fragment("LOWER(?) LIKE LOWER(?) ESCAPE '!'", field(r, ^field), ^pattern) or
+          fragment("LOWER(?) LIKE ? ESCAPE '!'", field(r, ^field), ^lowercase)
+      )
     end
 
     defp apply_filter(query, field, :in, value) do
       where(query, [r], field(r, ^field) in ^value)
     end
 
+    # The queries name the escape character, because SQLite has no default. It is not
+    # a backslash, which MySQL also treats as special in the string after `ESCAPE`.
     @doc false
     def sanitize_like(value) do
-      value
-      |> to_string()
-      |> String.replace("\\", "\\\\")
-      |> String.replace("%", "\\%")
-      |> String.replace("_", "\\_")
+      value |> to_string() |> String.replace(["!", "%", "_"], &("!" <> &1))
     end
 
     @doc false

@@ -576,12 +576,12 @@ defmodule Ectomancer.RepoTest do
   describe "sanitize_like/1" do
     test "escapes LIKE wildcard characters" do
       result = Repo.sanitize_like("test%value_search")
-      assert result == "test\\%value\\_search"
+      assert result == "test!%value!_search"
     end
 
-    test "escapes backslash" do
-      result = Repo.sanitize_like("a\\b")
-      assert result == "a\\\\b"
+    test "escapes the escape character, which is not a backslash" do
+      assert Repo.sanitize_like("a!b") == "a!!b"
+      assert Repo.sanitize_like("a\\b") == "a\\b"
     end
 
     test "passes through normal strings" do
