@@ -94,6 +94,7 @@
     outline: none;
     transition: border-color 0.2s;
   }
+  .connection-bar #token { flex: 0 1 200px; min-width: 120px; }
   .connection-bar input:focus { border-color: var(--accent); }
   .btn {
     background: var(--accent);
@@ -271,15 +272,6 @@
     color: var(--text-muted);
     font-size: 13px;
   }
-  .spinner {
-    width: 16px; height: 16px;
-    border: 2px solid var(--border);
-    border-top-color: var(--accent);
-    border-radius: 50%;
-    animation: spin 0.8s linear infinite;
-    margin-right: 8px;
-  }
-  @keyframes spin { to { transform: rotate(360deg); } }
 
   /* Log */
   .log-container {
@@ -349,8 +341,10 @@
   <div class="connection-bar">
     <label for="serverUrl">Server</label>
     <input type="url" id="serverUrl" value="http://localhost:4000/mcp" placeholder="http://localhost:4000/mcp" spellcheck="false">
-    <button class="btn" id="connectBtn" onclick="connect()">Connect</button>
-    <button class="btn secondary" id="disconnectBtn" onclick="disconnect()" disabled>Disconnect</button>
+    <label for="token">Bearer token</label>
+    <input type="password" id="token" placeholder="optional" autocomplete="off" spellcheck="false">
+    <button class="btn" id="connectBtn">Connect</button>
+    <button class="btn secondary" id="disconnectBtn" disabled>Disconnect</button>
   </div>
 
   <!-- Main Layout -->
@@ -362,10 +356,7 @@
         <span class="count" id="toolCount">0</span>
       </div>
       <div class="tool-list" id="toolList">
-        <div class="loading">
-          <div class="spinner"></div>
-          Connect to a server to discover tools
-        </div>
+        <div class="loading">Connect to a server to discover tools</div>
       </div>
     </div>
 
@@ -375,7 +366,7 @@
         <div class="empty-state">
           <div class="icon">◈</div>
           <h2>Welcome to Ectomancer</h2>
-          <p>Connect to any Ectomancer MCP server to browse its tools, inspect schemas, and call them interactively — all from your browser.</p>
+          <p>Connect to an Ectomancer MCP server to browse its tools, inspect schemas, and call them interactively — all from your browser.</p>
           <p style="margin-top: 12px; font-size: 12px;">Enter the server URL above and click <strong>Connect</strong>.</p>
         </div>
       </div>
@@ -386,8 +377,8 @@
           <h3>Result</h3>
           <div>
             <span id="resultTime" style="font-size: 11px; color: var(--text-muted); margin-right: 12px;"></span>
-            <button class="btn secondary" onclick="clearResult()" style="font-size: 11px; padding: 3px 10px;">Clear</button>
-            <button class="btn secondary" onclick="copyResult()" style="font-size: 11px; padding: 3px 10px; margin-left: 4px;">Copy</button>
+            <button class="btn secondary" id="clearBtn" style="font-size: 11px; padding: 3px 10px;">Clear</button>
+            <button class="btn secondary" id="copyBtn" style="font-size: 11px; padding: 3px 10px; margin-left: 4px;">Copy</button>
           </div>
         </div>
         <div class="result-body" id="resultBody">
@@ -400,410 +391,372 @@
 
 <script>
 // ─── State ───────────────────────────────────────────────────────────────
-let sessionId = null;
-let messageEndpoint = null;
-let eventSource = null;
+// null while disconnected, otherwise { url, token, sessionId, protocolVersion }
+let session = null;
 let tools = [];
-let activeToolName = null;
+let activeTool = null;
 let resultData = null;
+let messageId = 0;
+
+const PROTOCOL_VERSION = '2025-06-18';
+const REQUEST_TIMEOUT_MS = 60000;
+
+const byId = id => document.getElementById(id);
+
+// Names and descriptions come from the server, so they only become text, never HTML
+function el(tag, attributes = {}, ...children) {
+  const node = document.createElement(tag);
+  for (const [name, value] of Object.entries(attributes)) {
+    if (name === 'onclick') node.addEventListener('click', value);
+    else node.setAttribute(name, value);
+  }
+  node.append(...children);
+  return node;
+}
+
+// ─── MCP over Streamable HTTP ────────────────────────────────────────────
+async function post(target, message) {
+  const headers = {
+    'Content-Type': 'application/json',
+    'Accept': 'application/json, text/event-stream'
+  };
+  if (target.token) headers['Authorization'] = `Bearer ${target.token}`;
+  if (target.sessionId) headers['Mcp-Session-Id'] = target.sessionId;
+  if (target.protocolVersion) headers['MCP-Protocol-Version'] = target.protocolVersion;
+
+  return fetch(target.url, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ jsonrpc: '2.0', ...message }),
+    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS)
+  });
+}
+
+// A response is JSON, or an event stream that contains the JSON
+function parseBody(contentType, body) {
+  if (!contentType.includes('text/event-stream')) return [JSON.parse(body)];
+
+  return body.split(/\r?\n\r?\n/).flatMap(event => {
+    const data = event.split(/\r?\n/)
+      .filter(line => line.startsWith('data:'))
+      .map(line => line.slice(5).replace(/^ /, ''));
+    return data.length > 0 ? [JSON.parse(data.join('\n'))] : [];
+  });
+}
+
+async function request(target, method, params = {}) {
+  const id = ++messageId;
+  const response = await post(target, { id, method, params });
+  const body = await response.text();
+
+  let messages = [];
+  try {
+    messages = parseBody(response.headers.get('content-type') || '', body);
+  } catch (_) { /* not an MCP response, reported below */ }
+
+  const message = messages.find(m => m && m.id === id) || messages.find(m => m && m.error);
+
+  if (message && message.result !== undefined) return { result: message.result, response };
+  if (response.status === 401) throw new Error('Unauthorized (401). Check the token.');
+  if (response.status === 404) throw new Error('Not found (404). Check the URL, or connect again if the session ended.');
+  if (message && message.error && message.error.message) throw new Error(errorText(message.error));
+  throw new Error(`The server did not send an MCP response (HTTP ${response.status})`);
+}
+
+function errorText(error) {
+  const detail = error.data && error.data.message;
+  const errors = error.data && Array.isArray(error.data.errors)
+    ? error.data.errors.map(e => `${e.field}: ${e.message}`).join('; ')
+    : '';
+  return [error.message, detail, errors].filter(Boolean).join(': ') + ` (${error.code})`;
+}
 
 // ─── Connection ──────────────────────────────────────────────────────────
-function connect() {
-  const baseUrl = document.getElementById('serverUrl').value.replace(/\/+$/, '');
-  if (!baseUrl) return log('Server URL is required', 'error');
+async function connect() {
+  const url = byId('serverUrl').value.trim();
+  if (!url) return log('Server URL is required', 'error');
 
   setStatus('connecting', 'Connecting…');
-  document.getElementById('connectBtn').disabled = true;
-  log(`Connecting to ${baseUrl}/sse …`);
+  byId('connectBtn').disabled = true;
+  log(`Connecting to ${url} …`);
 
-  if (eventSource) eventSource.close();
-
-  // The MCP SSE endpoint is at {baseUrl}/sse
-  const sseUrl = `${baseUrl}/sse`;
-  eventSource = new EventSource(sseUrl);
-
-  eventSource.onopen = () => {
-    log(`SSE connection opened`, 'success');
-  };
-
-  eventSource.addEventListener('endpoint', (e) => {
-    messageEndpoint = e.data;
-    // Extract sessionId from endpoint URL
-    try {
-      const u = new URL(messageEndpoint);
-      sessionId = u.searchParams.get('sessionId');
-    } catch(_) { sessionId = 'unknown'; }
-    setStatus('connected', `Connected · ${sessionId.slice(0,8)}…`);
-    document.getElementById('connectBtn').disabled = true;
-    document.getElementById('disconnectBtn').disabled = false;
-    log(`MCP session established: ${sessionId}`, 'success');
-    log(`POST endpoint: ${messageEndpoint}`);
-    loadTools();
-  });
-
-  eventSource.addEventListener('message', (e) => {
-    try {
-      const msg = JSON.parse(e.data);
-      handleMessage(msg);
-    } catch(err) {
-      // Might be keepalive or non-JSON
-    }
-  });
-
-  eventSource.onerror = () => {
-    if (eventSource.readyState === EventSource.CLOSED) {
-      setStatus('disconnected', 'Disconnected');
-      document.getElementById('connectBtn').disabled = false;
-      document.getElementById('disconnectBtn').disabled = true;
-      log('Connection lost', 'error');
-    }
-  };
-}
-
-function disconnect() {
-  if (eventSource) { eventSource.close(); eventSource = null; }
-  sessionId = null;
-  messageEndpoint = null;
-  tools = [];
-  activeToolName = null;
-  setStatus('disconnected', 'Disconnected');
-  document.getElementById('connectBtn').disabled = false;
-  document.getElementById('disconnectBtn').disabled = true;
-  renderToolList();
-  document.getElementById('toolDetail').innerHTML = `
-    <div class="empty-state">
-      <div class="icon">◈</div>
-      <h2>Disconnected</h2>
-      <p>Connect to a server to browse its tools.</p>
-    </div>`;
-  document.getElementById('resultPanel').style.display = 'none';
-  log('Disconnected', 'error');
-}
-
-// ─── MCP JSON-RPC ────────────────────────────────────────────────────────
-let messageId = 1;
-
-function sendRequest(method, params = {}) {
-  return new Promise((resolve, reject) => {
-    if (!messageEndpoint) return reject(new Error('Not connected'));
-
-    const id = messageId++;
-    const body = JSON.stringify({ jsonrpc: '2.0', id, method, params });
-
-    // Store pending handler
-    pendingRequests[id] = { resolve, reject, method };
-
-    fetch(messageEndpoint, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body
-    }).catch(err => {
-      delete pendingRequests[id];
-      reject(err);
+  try {
+    const target = { url, token: byId('token').value.trim(), sessionId: null, protocolVersion: null };
+    const { result, response } = await request(target, 'initialize', {
+      protocolVersion: PROTOCOL_VERSION,
+      capabilities: {},
+      clientInfo: { name: 'ectomancer-playground', version: '1.0.0' }
     });
 
-    // Timeout after 30s
-    setTimeout(() => {
-      if (pendingRequests[id]) {
-        delete pendingRequests[id];
-        reject(new Error(`Request ${method} timed out`));
-      }
-    }, 30000);
-  });
-}
+    target.sessionId = response.headers.get('mcp-session-id');
+    target.protocolVersion = result.protocolVersion;
+    await post(target, { method: 'notifications/initialized' });
 
-const pendingRequests = {};
-
-function handleMessage(msg) {
-  if (msg.id && pendingRequests[msg.id]) {
-    const { resolve, reject } = pendingRequests[msg.id];
-    delete pendingRequests[msg.id];
-    if (msg.error) {
-      reject(new Error(msg.error.message || JSON.stringify(msg.error)));
-    } else {
-      resolve(msg.result);
-    }
+    session = target;
+    showConnected();
+    byId('disconnectBtn').disabled = false;
+    log(`Connected to ${result.serverInfo.name} ${result.serverInfo.version}`, 'success');
+    await loadTools();
+  } catch (error) {
+    session = null;
+    setStatus('disconnected', 'Disconnected');
+    byId('connectBtn').disabled = false;
+    log(`Connection failed: ${connectionError(error, url)}`, 'error');
   }
 }
 
-// ─── Tool Operations ─────────────────────────────────────────────────────
+// The browser hides why it blocked a request. For another origin it is most likely CORS.
+function connectionError(error, url) {
+  if (error.name === 'TimeoutError') return 'the server did not answer in time';
+  if (!(error instanceof TypeError)) return error.message;
+
+  const origin = new URL(url, window.location.href).origin;
+  return origin === window.location.origin
+    ? error.message
+    : `${error.message}. The server is not running, or it does not allow requests from ` +
+      'this page (CORS). Serve this page from your own app, as the README shows.';
+}
+
+async function disconnect() {
+  const old = session;
+  session = null;
+  tools = [];
+  activeTool = null;
+
+  setStatus('disconnected', 'Disconnected');
+  byId('connectBtn').disabled = false;
+  byId('disconnectBtn').disabled = true;
+  renderToolList();
+  showMessage('Disconnected', 'Connect to a server to browse its tools.');
+  clearResult();
+  log('Disconnected');
+
+  if (old && old.sessionId) {
+    const headers = { 'Mcp-Session-Id': old.sessionId, 'MCP-Protocol-Version': old.protocolVersion };
+    if (old.token) headers['Authorization'] = `Bearer ${old.token}`;
+    fetch(old.url, { method: 'DELETE', headers }).catch(() => {});
+  }
+}
+
+function showConnected() {
+  const id = session.sessionId ? ` · ${session.sessionId.slice(0, 16)}…` : '';
+  setStatus('connected', `Connected${id}`);
+}
+
+// ─── Tools ───────────────────────────────────────────────────────────────
 async function loadTools() {
   try {
-    log('Requesting tool list …');
-    const result = await sendRequest('tools/list');
-    tools = result.tools || [];
+    const found = [];
+    let cursor;
+    do {
+      const { result } = await request(session, 'tools/list', cursor ? { cursor } : {});
+      found.push(...(result.tools || []));
+      cursor = result.nextCursor;
+    } while (cursor);
+
+    tools = found;
     log(`Loaded ${tools.length} tools`, 'success');
     renderToolList();
-    if (tools.length > 0) {
-      selectTool(tools[0].name);
-    }
-  } catch(err) {
-    log(`Failed to load tools: ${err.message}`, 'error');
+    if (tools.length > 0) selectTool(tools[0]);
+  } catch (error) {
+    log(`Failed to load tools: ${error.message}`, 'error');
   }
 }
 
-async function callTool(name) {
-  const tool = tools.find(t => t.name === name);
-  if (!tool) return;
+async function callTool() {
+  const tool = activeTool;
+  const button = byId('callBtn');
+  if (!session || !tool || button.disabled) return;
 
-  const args = {};
-  if (tool.inputSchema && tool.inputSchema.properties) {
-    for (const [key, prop] of Object.entries(tool.inputSchema.properties)) {
-      const el = document.getElementById(`arg-${name}-${key}`);
-      if (el) {
-        const val = el.value;
-        if (val !== '' && val !== undefined && val !== null) {
-          args[key] = tryParse(val);
-        }
-      }
-    }
-  }
-
-  log(`Calling ${name} …`);
-  setStatus('connecting', `Calling ${name}…`);
-  document.getElementById(`call-${name}`).disabled = true;
-
+  let args;
   try {
-    const result = await sendRequest('tools/call', { name, arguments: args });
-    resultData = result;
-    displayResult(result);
-    log(`${name} completed`, 'success');
-    setStatus('connected', `Connected · ${sessionId.slice(0,8)}…`);
-  } catch(err) {
-    displayError(err.message);
-    log(`${name} failed: ${err.message}`, 'error');
-    setStatus('connected', `Connected · ${sessionId.slice(0,8)}…`);
+    args = readArguments(tool);
+  } catch (error) {
+    return displayResult(error.message, true);
   }
-  document.getElementById(`call-${name}`).disabled = false;
+
+  log(`Calling ${tool.name} …`);
+  setStatus('connecting', `Calling ${tool.name}…`);
+  button.disabled = true;
+
+  const current = session;
+  try {
+    const { result } = await request(current, 'tools/call', { name: tool.name, arguments: args });
+    if (session !== current) return;
+    displayResult(result, result.isError === true);
+    log(`${tool.name} ${result.isError ? 'returned an error' : 'completed'}`, result.isError ? 'error' : 'success');
+  } catch (error) {
+    if (session !== current) return;
+    displayResult(error.message, true);
+    log(`${tool.name} failed: ${error.message}`, 'error');
+  } finally {
+    button.disabled = false;
+    if (session === current) showConnected();
+  }
+}
+
+// ─── Arguments ───────────────────────────────────────────────────────────
+const propertiesOf = tool => Object.entries((tool.inputSchema && tool.inputSchema.properties) || {});
+const typesOf = property => [].concat(property.type || 'string');
+const fieldId = key => `arg-${key}`;
+
+function readArguments(tool) {
+  const args = {};
+  for (const [key, property] of propertiesOf(tool)) {
+    const text = byId(fieldId(key)).value;
+    if (text !== '') args[key] = parseArgument(key, typesOf(property), text);
+  }
+  return args;
+}
+
+// Follows the declared type, so that "123" stays a string in a string field
+function parseArgument(key, types, text) {
+  if (types.includes('string')) return text;
+  if (types.includes('boolean')) return text === 'true';
+
+  let value;
+  try {
+    value = JSON.parse(text);
+  } catch (_) {
+    throw new Error(`${key} is not valid JSON`);
+  }
+  return value;
+}
+
+function argumentInput(key, property) {
+  const id = fieldId(key);
+  const types = typesOf(property);
+  const hint = property.description || '';
+
+  if (types.includes('boolean')) {
+    return el('select', { id },
+      el('option', { value: '' }, '—'),
+      el('option', { value: 'true' }, 'true'),
+      el('option', { value: 'false' }, 'false'));
+  }
+  if (types.includes('object') || types.includes('array')) {
+    return el('textarea', { id, placeholder: `${hint} (JSON)`.trim(), spellcheck: 'false' });
+  }
+  if (types.includes('integer') || types.includes('number')) {
+    return el('input', { id, type: 'number', step: types.includes('number') ? 'any' : '1', placeholder: hint });
+  }
+  return el('input', { id, type: 'text', placeholder: hint, spellcheck: 'false' });
 }
 
 // ─── Rendering ───────────────────────────────────────────────────────────
 function renderToolList() {
-  const container = document.getElementById('toolList');
-  const count = document.getElementById('toolCount');
+  byId('toolCount').textContent = tools.length;
+  const list = byId('toolList');
 
   if (tools.length === 0) {
-    container.innerHTML = `<div class="loading"><div class="spinner"></div>No tools discovered</div>`;
-    count.textContent = '0';
+    const text = session ? 'This server has no tools' : 'Connect to a server to discover tools';
+    list.replaceChildren(el('div', { class: 'loading' }, text));
     return;
   }
 
-  count.textContent = tools.length;
-  container.innerHTML = tools.map(t => `
-    <div class="tool-item ${t.name === activeToolName ? 'active' : ''}"
-         onclick="selectTool('${t.name}')"
-         id="tool-${t.name}">
-      <div class="name">${escapeHtml(t.name)}</div>
-      <div class="desc">${escapeHtml(t.description || 'No description')}</div>
-    </div>
-  `).join('');
+  list.replaceChildren(...tools.map(tool =>
+    el('div', { class: tool === activeTool ? 'tool-item active' : 'tool-item', onclick: () => selectTool(tool) },
+      el('div', { class: 'name' }, tool.name),
+      el('div', { class: 'desc' }, tool.description || 'No description'))));
 }
 
-function selectTool(name) {
-  activeToolName = name;
-  const tool = tools.find(t => t.name === name);
-  if (!tool) return;
+function selectTool(tool) {
+  activeTool = tool;
+  renderToolList();
 
-  // Update sidebar
-  document.querySelectorAll('.tool-item').forEach(el => el.classList.remove('active'));
-  const activeEl = document.getElementById(`tool-${name}`);
-  if (activeEl) activeEl.classList.add('active');
+  const required = new Set((tool.inputSchema && tool.inputSchema.required) || []);
+  const properties = propertiesOf(tool);
 
-  // Render detail
-  const detail = document.getElementById('toolDetail');
-  const schema = tool.inputSchema || {};
-  const props = schema.properties || {};
-  const required = new Set(schema.required || []);
+  const fields = properties.map(([key, property]) => {
+    const label = el('label', { for: fieldId(key) }, key,
+      el('span', { class: 'type' }, typesOf(property).join(' | ')));
+    if (required.has(key)) label.append(el('span', { class: 'required' }, '*'));
+    return el('div', { class: 'arg-field' }, label, argumentInput(key, property));
+  });
 
-  let fields = '';
-  if (Object.keys(props).length > 0) {
-    fields = Object.entries(props).map(([key, prop]) => {
-      const isReq = required.has(key);
-      const type = prop.type || 'string';
-      const desc = prop.description || '';
-      const inputType = type === 'integer' || type === 'number' ? 'number' :
-                         type === 'boolean' ? 'select' : 'text';
-      const placeholder = desc;
-      let input = '';
-      if (inputType === 'select') {
-        input = `<select id="arg-${name}-${key}">
-          <option value="">—</option>
-          <option value="true">true</option>
-          <option value="false">false</option>
-        </select>`;
-      } else if (type === 'object' || type === 'array') {
-        input = `<textarea id="arg-${name}-${key}" placeholder="${escapeHtml(desc)} (JSON)"></textarea>`;
-      } else {
-        input = `<input type="${inputType}" id="arg-${name}-${key}" placeholder="${escapeHtml(placeholder)}" spellcheck="false">`;
-      }
-      return `
-        <div class="arg-field">
-          <label>
-            ${escapeHtml(key)}
-            <span class="type">${type}</span>
-            ${isReq ? '<span class="required">*</span>' : ''}
-          </label>
-          ${input}
-        </div>`;
-    }).join('');
-  } else {
-    fields = `<p style="color: var(--text-muted); font-size: 13px;">No arguments required.</p>`;
-  }
+  if (fields.length === 0) fields.push(el('p', { class: 'tool-desc' }, 'This tool has no arguments.'));
 
-  const examples = getExamples(name);
-
-  detail.innerHTML = `
-    <h2>${escapeHtml(tool.name)}</h2>
-    <div class="tool-desc">${escapeHtml(tool.description || 'No description available.')}</div>
-
-    <div style="display: flex; gap: 6px; margin-bottom: 16px; flex-wrap: wrap;">
-      <button class="btn" id="call-${name}" onclick="callTool('${name}')">
-        ▶ Call Tool
-      </button>
-      ${examples ? `<button class="btn secondary" onclick="fillExample('${name}')">📋 Load Example</button>` : ''}
-    </div>
-
-    <h3>Arguments</h3>
-    ${fields}
-  `;
-
-  // Store examples as data attribute
-  if (examples) {
-    detail.dataset.examples = JSON.stringify(examples);
-  }
+  byId('toolDetail').replaceChildren(
+    el('h2', {}, tool.name),
+    el('div', { class: 'tool-desc' }, tool.description || 'No description available.'),
+    el('button', { class: 'btn', id: 'callBtn', onclick: callTool }, '▶ Call Tool'),
+    el('h3', {}, 'Arguments'),
+    ...fields);
 }
 
-function getExamples(toolName) {
-  // Smart examples for common Ectomancer patterns
-  if (toolName.startsWith('list_')) {
-    return { limit: 10 };
-  }
-  if (toolName.startsWith('get_')) {
-    return { id: 1 };
-  }
-  if (toolName.startsWith('create_')) {
-    return { /* empty - user fills in */ };
-  }
-  return null;
+function showMessage(title, text) {
+  byId('toolDetail').replaceChildren(
+    el('div', { class: 'empty-state' },
+      el('div', { class: 'icon' }, '◈'), el('h2', {}, title), el('p', {}, text)));
 }
 
-function fillExample(toolName) {
-  const detail = document.getElementById('toolDetail');
-  if (!detail.dataset.examples) return;
-  const examples = JSON.parse(detail.dataset.examples);
-  for (const [key, val] of Object.entries(examples)) {
-    const el = document.getElementById(`arg-${toolName}-${key}`);
-    if (el) el.value = val;
+function displayResult(result, isError = false) {
+  resultData = formatResult(result);
+  byId('resultPanel').style.display = 'flex';
+  byId('resultTime').textContent = new Date().toLocaleTimeString();
+  byId('resultBody').replaceChildren(el('pre', { class: isError ? 'error-result' : '' }, resultData));
+}
+
+// Text content is usually JSON, which is easier to read without the MCP wrapper
+function formatResult(result) {
+  if (typeof result === 'string') return result;
+  const content = result && result.content;
+  if (!Array.isArray(content) || !content.every(item => item.type === 'text')) {
+    return JSON.stringify(result, null, 2);
   }
-}
-
-function displayResult(result) {
-  const panel = document.getElementById('resultPanel');
-  const body = document.getElementById('resultBody');
-  const time = document.getElementById('resultTime');
-
-  panel.style.display = 'flex';
-  time.textContent = new Date().toLocaleTimeString();
-  body.innerHTML = `<pre>${escapeHtml(formatResult(result))}</pre>`;
-}
-
-function displayError(message) {
-  const panel = document.getElementById('resultPanel');
-  const body = document.getElementById('resultBody');
-  const time = document.getElementById('resultTime');
-
-  panel.style.display = 'flex';
-  time.textContent = new Date().toLocaleTimeString();
-  body.innerHTML = `<pre class="error-result">${escapeHtml(message)}</pre>`;
+  return content.map(({ text }) => {
+    try { return JSON.stringify(JSON.parse(text), null, 2); } catch (_) { return text; }
+  }).join('\n');
 }
 
 function clearResult() {
-  document.getElementById('resultPanel').style.display = 'none';
+  byId('resultPanel').style.display = 'none';
   resultData = null;
 }
 
 function copyResult() {
-  if (!resultData) return;
-  const text = formatResult(resultData);
-  navigator.clipboard.writeText(text).then(() => {
-    log('Result copied to clipboard', 'success');
-  }).catch(() => {
-    log('Failed to copy', 'error');
-  });
+  if (resultData === null) return;
+  navigator.clipboard.writeText(resultData)
+    .then(() => log('Result copied to clipboard', 'success'))
+    .catch(() => log('Failed to copy', 'error'));
 }
 
-// ─── Helpers ─────────────────────────────────────────────────────────────
 function setStatus(state, text) {
-  const dot = document.getElementById('statusDot');
-  const label = document.getElementById('statusText');
-  dot.className = 'status-dot ' + state;
-  label.textContent = text;
+  byId('statusDot').className = `status-dot ${state}`;
+  byId('statusText').textContent = text;
 }
 
-function log(msg, type = '') {
-  const container = document.getElementById('logContainer');
-  const line = document.createElement('div');
-  line.className = 'log-line ' + type;
-  const time = new Date().toLocaleTimeString();
-  line.textContent = `[${time}] ${msg}`;
-  container.appendChild(line);
+function log(message, type = '') {
+  const container = byId('logContainer');
+  container.append(el('div', { class: `log-line ${type}` }, `[${new Date().toLocaleTimeString()}] ${message}`));
+  while (container.children.length > 50) container.firstChild.remove();
   container.scrollTop = container.scrollHeight;
-  // Keep max 50 log lines
-  while (container.children.length > 50) container.removeChild(container.firstChild);
 }
 
-function escapeHtml(str) {
-  if (!str) return '';
-  const div = document.createElement('div');
-  div.textContent = str;
-  return div.innerHTML;
-}
+// ─── Start ───────────────────────────────────────────────────────────────
+byId('connectBtn').addEventListener('click', connect);
+byId('disconnectBtn').addEventListener('click', disconnect);
+byId('clearBtn').addEventListener('click', clearResult);
+byId('copyBtn').addEventListener('click', copyResult);
 
-function tryParse(str) {
-  // Try to parse JSON, otherwise return as string
-  if (str === 'true') return true;
-  if (str === 'false') return false;
-  if (str === 'null' || str === '') return null;
-  if (!isNaN(str) && str.trim() !== '') return Number(str);
-  try { return JSON.parse(str); } catch(_) { return str; }
-}
+document.addEventListener('keydown', event => {
+  if (event.key !== 'Enter') return;
+  const inConnectionBar = ['serverUrl', 'token'].includes(document.activeElement.id);
 
-function formatResult(result) {
-  if (result === null || result === undefined) return '(empty)';
-  if (typeof result === 'string') return result;
-  return JSON.stringify(result, null, 2);
-}
-
-// ─── Keyboard shortcuts ─────────────────────────────────────────────────
-document.addEventListener('keydown', (e) => {
-  // Ctrl+Enter or Cmd+Enter to call active tool
-  if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
-    if (activeToolName) callTool(activeToolName);
-  }
-  // Enter in URL field to connect
-  if (e.key === 'Enter' && document.activeElement === document.getElementById('serverUrl')) {
-    if (document.getElementById('connectBtn').disabled === false) connect();
-  }
+  if (event.ctrlKey || event.metaKey) callTool();
+  else if (inConnectionBar && !byId('connectBtn').disabled) connect();
 });
 
-// ─── Auto-connect if URL has ?connect param ────────────────────────────
-window.addEventListener('DOMContentLoaded', () => {
+// `?url=` fills in the server, and also connects unless `?auto=false`. `?connect=` is an alias.
+{
   const params = new URLSearchParams(window.location.search);
-  const autoUrl = params.get('connect');
-  if (autoUrl) {
-    document.getElementById('serverUrl').value = autoUrl;
-    setTimeout(connect, 300);
-  }
-});
+  const url = params.get('connect') || params.get('url');
 
-// Also handle ?url= param (alias)
-window.addEventListener('DOMContentLoaded', () => {
-  const params = new URLSearchParams(window.location.search);
-  if (params.get('url')) {
-    document.getElementById('serverUrl').value = params.get('url');
-    if (params.get('auto') !== 'false') setTimeout(connect, 300);
-  }
-});
+  if (url) byId('serverUrl').value = url;
+  else if (window.location.protocol.startsWith('http')) byId('serverUrl').value = `${window.location.origin}/mcp`;
+
+  if (url && params.get('auto') !== 'false') connect();
+}
 </script>
 </body>
 </html>
