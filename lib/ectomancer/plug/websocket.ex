@@ -103,7 +103,8 @@ if Code.ensure_loaded?(Phoenix.Socket.Transport) do
       session_opts = [
         session_id: session_id,
         server_module: state.server,
-        name: Module.concat(state.server, :"WS_#{session_id}"),
+        # Not an atom: one per connection would eventually fill the atom table
+        name: {:via, Registry, {Ectomancer.SessionRegistry, {state.server, session_id}}},
         transport: session_config.transport,
         session_idle_timeout: session_config.session_idle_timeout || 1_800_000,
         timeout: session_config.timeout || 30_000,
@@ -182,6 +183,14 @@ if Code.ensure_loaded?(Phoenix.Socket.Transport) do
     end
 
     @impl Phoenix.Socket.Transport
+    def terminate(_reason, %{session_pid: pid}) when is_pid(pid) do
+      # Otherwise the session would stay up until its idle timeout
+      GenServer.stop(pid, :normal, 5_000)
+      :ok
+    catch
+      :exit, _reason -> :ok
+    end
+
     def terminate(_reason, _state), do: :ok
 
     defp resolve_server(_state) do
