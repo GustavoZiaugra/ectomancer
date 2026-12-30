@@ -42,16 +42,52 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- **Resources can be read.** `resources/read` failed with `Tool execution crashed` for
-  every custom resource and for the generated `ectomancer://schemas/{name}` resources.
-- The `ectomancer://schemas` resource, which lists the exposed schemas, is registered. It
-  was generated but never appeared in `resources/list`.
+#### Tools
+
 - Whole numbers are accepted for `:float` parameters and for `:float` and `:decimal`
   fields and their filters, for example `{"price": 10}`. The input schema says
   `"type": "number"`, but only `10.5` or `10.0` worked. Handlers of `:float` parameters
   still get floats.
 - `:decimal` fields and their filters accept strings such as `"10.50"`, so that no digits
   are lost.
+- `batch_destroy`, `_in` filters and array fields accept numbers and booleans when the
+  field has that type, such as `ids: [1, 2]`. Only strings were accepted, which still
+  work.
+- `create`, `upsert` and `batch_create` work for schemas with a natural or composite
+  primary key.
+- Embeds can be written. Their parameters were published and checked as strings. Without
+  a `changeset/2`, a schema with an embed could not be written at all.
+- `upsert` tools return their result. They wrote the record and then answered
+  `Tool execution failed`.
+- `upsert` restores a soft-deleted record, as documented, also when the `changeset/2` of the
+  schema does not cast the soft-delete field. The record was updated, but stayed deleted.
+- `destroy` and `batch_destroy` work with a soft-delete field of type `:utc_datetime`,
+  `:utc_datetime_usec` or `:naive_datetime_usec`. Only `:naive_datetime` did.
+- `expose` compiles with `associations:`, and `create` tools write the nested records.
+- Nested records are linked through the association that was named. With several
+  associations between two schemas, or one that refers to its own schema, the wrong key
+  was set. What a client sends for them goes through their `changeset/2` only, and
+  `Ectomancer.Repo.create/3` accepts string keys for them.
+- `_contains` and `_icontains` filters find text with `%`, `_` or `\` on SQLite.
+  `_icontains` also finds letters outside of ASCII there, when the case is the same.
+- Validation errors on `Ecto.Enum` and array fields and errors from
+  `unsafe_validate_unique` name the field. They were `Tool execution failed`, or
+  `internal_error` in a batch.
+- A value that is not valid UTF-8, such as an image in a `:binary` field, is returned as
+  Base64. One such row made the whole call fail.
+- Fields of type `{:map, type}` are objects in the input schema. They were strings, which
+  the field then refused.
+- `actions: [:restore]` together with `soft_delete: true` generates one `restore` tool. It
+  was listed twice.
+
+#### Resources, prompts and transports
+
+- **Resources can be read.** `resources/read` failed with `Tool execution crashed` for
+  every custom resource and for the generated `ectomancer://schemas/{name}` resources.
+- The `ectomancer://schemas` resource, which lists the exposed schemas, is registered. It
+  was generated but never appeared in `resources/list`.
+- The metadata of a schema only calls a field required when it is a primary key that the
+  client has to choose. It said so about fields that cannot be written.
 - **Prompt arguments accept the strings that MCP clients send.** `"30"` is cast for an
   `:integer` argument, and likewise for `:float`, `:boolean`, lists, maps and arrays. Only
   raw JSON numbers and booleans worked, which the MCP specification does not allow.
@@ -69,30 +105,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   transport that 3.0 removed. It now speaks Streamable HTTP, can send a bearer token, and
   no longer inserts text from the server into the page as HTML. The README shows how to
   serve it from your app, which browsers require.
-- `upsert` tools return their result. They wrote the record and then answered
-  `Tool execution failed`.
-- `destroy` and `batch_destroy` work with a soft-delete field of type `:utc_datetime`,
-  `:utc_datetime_usec` or `:naive_datetime_usec`. Only `:naive_datetime` did.
-- `_contains` and `_icontains` filters find text with `%`, `_` or `\` on SQLite.
-  `_icontains` also finds uppercase letters outside of ASCII there.
-- A value that is not valid UTF-8, such as an image in a `:binary` field, is returned as
-  Base64. One such row made the whole call fail.
-- Validation errors on `Ecto.Enum` and array fields and errors from
-  `unsafe_validate_unique` name the field. They were `Tool execution failed`, or
-  `internal_error` in a batch.
-- `batch_destroy`, `_in` filters and array fields accept numbers and booleans when the
-  field has that type, such as `ids: [1, 2]`. Only strings were accepted, which still
-  work.
-- `create`, `upsert` and `batch_create` work for schemas with a natural or composite
-  primary key.
-- Embeds can be written. Their parameters were published and checked as strings. Without
-  a `changeset/2`, a schema with an embed could not be written at all.
-- `expose` compiles with `associations:`, and `create` tools write the nested records.
-- Nested records are linked through the association that was named. With several
-  associations between two schemas, or one that refers to its own schema, the wrong key
-  was set. What a client sends for them goes through their `changeset/2` only, and
-  `Ectomancer.Repo.create/3` accepts string keys for them.
+
 #### Installers
+
 - **The installers work in a new Phoenix project.** They stopped with "Missing required
   dependencies: ecto, plug", because `mix phx.new` only adds these through `ecto_sql` and
   `phoenix`.
@@ -122,7 +137,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   router when the route had options, and left the deleted MCP module in the supervision
   tree. While other files use the MCP module or Ectomancer, it keeps the module and the
   dependency, and lists those files.
+
 #### Oban
+
 - **The `retry_job` tool runs discarded jobs again.** It reported success, but the job had
   no attempts left, so Oban never ran it.
 - **The `cancel_job` tool stops a running job.** It reported success while the job ran to
