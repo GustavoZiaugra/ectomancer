@@ -47,10 +47,10 @@ if Code.ensure_loaded?(Phoenix.Socket.Transport) do
 
     If no `actor_from` is configured, the actor defaults to `nil`.
 
-    ## Auth via `connect` return value
+    ## Rejecting connections
 
-    Return `{:error, reason}` from the Phoenix socket connect callback to reject
-    the WebSocket connection before any MCP messages are processed.
+    When `actor_from` returns `{:error, reason}`, the connection is refused with
+    HTTP 403 before any MCP message is processed. Any other value is the actor.
     """
 
     @behaviour Phoenix.Socket.Transport
@@ -83,18 +83,23 @@ if Code.ensure_loaded?(Phoenix.Socket.Transport) do
 
         {:error, :missing_server_option}
       else
-        actor = extract_actor(state)
-
-        {:ok,
-         %{
-           server: server,
-           actor: actor,
-           session_pid: nil,
-           timeout: 30_000,
-           params: Map.get(state, :params) || %{},
-           connect_info: Map.get(state, :connect_info) || %{}
-         }}
+        case extract_actor(state) do
+          # Phoenix answers 403 instead of opening the socket
+          {:error, reason} -> {:error, reason}
+          actor -> {:ok, initial_state(server, actor, state)}
+        end
       end
+    end
+
+    defp initial_state(server, actor, state) do
+      %{
+        server: server,
+        actor: actor,
+        session_pid: nil,
+        timeout: 30_000,
+        params: Map.get(state, :params) || %{},
+        connect_info: Map.get(state, :connect_info) || %{}
+      }
     end
 
     @impl Phoenix.Socket.Transport

@@ -28,6 +28,12 @@ defmodule Ectomancer.Plug.WebSocketTest do
     end
   end
 
+  defmodule Endpoint do
+    use Phoenix.Endpoint, otp_app: :ectomancer
+
+    socket("/mcp/ws", Ectomancer.Plug.WebSocket, websocket: [check_origin: false])
+  end
+
   setup do
     previous =
       for key <- [:ws_server, :actor_from], do: {key, Application.fetch_env(:ectomancer, key)}
@@ -71,6 +77,26 @@ defmodule Ectomancer.Plug.WebSocketTest do
            }
 
     assert %{"actor" => "42"} = call_whoami(state, 2)
+  end
+
+  test "refuses the connection when actor_from returns an error" do
+    Application.put_env(:ectomancer, :actor_from, &actor_from_token/1)
+
+    assert WebSocket.connect(%{params: %{}}) == {:error, :unauthorized}
+    assert {:ok, %{actor: %{id: 1}}} = WebSocket.connect(%{params: %{"token" => "valid"}})
+  end
+
+  test "the endpoint answers 403 when actor_from returns an error" do
+    Application.put_env(:ectomancer, :actor_from, &actor_from_token/1)
+    Application.put_env(:ectomancer, Endpoint, server: false)
+    on_exit(fn -> Application.delete_env(:ectomancer, Endpoint) end)
+    start_supervised!(Endpoint)
+
+    refused = upgrade("/mcp/ws/websocket")
+    assert refused.status == 403
+    refute refused.state == :upgraded
+
+    assert upgrade("/mcp/ws/websocket?token=valid").state == :upgraded
   end
 
   test "keeps the actors of concurrent connections apart" do
@@ -189,6 +215,23 @@ defmodule Ectomancer.Plug.WebSocketTest do
 
     # Leaves room for unrelated processes; one atom per connection would add 50
     assert :erlang.system_info(:atom_count) - before < 25
+  end
+
+  defp actor_from_token(%{params: %{"token" => "valid"}}), do: %{id: 1}
+  defp actor_from_token(_info), do: {:error, :unauthorized}
+
+  defp upgrade(path) do
+    conn = Plug.Test.conn(:get, path)
+
+    headers = [
+      {"host", "www.example.com"},
+      {"connection", "upgrade"},
+      {"upgrade", "websocket"},
+      {"sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ=="},
+      {"sec-websocket-version", "13"}
+    ]
+
+    Endpoint.call(%{conn | req_headers: headers}, Endpoint.init([]))
   end
 
   defp open_session(connection \\ []) do
