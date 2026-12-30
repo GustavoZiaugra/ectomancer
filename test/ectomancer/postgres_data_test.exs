@@ -20,6 +20,9 @@ defmodule Ectomancer.PostgresDataTest do
       field(:title, :string)
       field(:nums, {:array, :integer})
       field(:blob, :binary)
+      field(:price, :decimal)
+      field(:prices, {:array, :decimal})
+      field(:ratio, :float)
       field(:deleted_at, :utc_datetime_usec)
 
       embeds_one :address, Address, on_replace: :update do
@@ -59,6 +62,7 @@ defmodule Ectomancer.PostgresDataTest do
     SQL.query!(PostgresRepo, """
     CREATE TABLE pg_data_docs (
       code TEXT PRIMARY KEY, title VARCHAR(255), nums INTEGER[], blob BYTEA,
+      price NUMERIC, prices NUMERIC[], ratio DOUBLE PRECISION,
       deleted_at TIMESTAMP, address JSONB
     )
     """)
@@ -82,6 +86,27 @@ defmodule Ectomancer.PostgresDataTest do
              tool.execute(params, %{assigns: %{ectomancer_actor: nil}})
 
     Jason.decode!(text)
+  end
+
+  test "whole numbers and numeric strings fit decimal and float columns" do
+    assert %{"price" => "10.50", "prices" => ["1", "2.25"], "ratio" => 2.0} =
+             call("create_doc", %{
+               "code" => "d",
+               "price" => "10.50",
+               "prices" => [1, "2.25"],
+               "ratio" => 2
+             })
+
+    for filter <- [
+          %{"price_gt" => 10},
+          %{"price_lte" => "10.5"},
+          %{"price_in" => [3, "10.5"]},
+          %{"prices" => [1, 2.25]},
+          %{"ratio_in" => [2, "3.5"]},
+          %{"ratio_gte" => 2}
+        ] do
+      assert [%{"code" => "d"}] = call("list_docs", filter)
+    end
   end
 
   test "contains and icontains find special characters" do
