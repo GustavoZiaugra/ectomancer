@@ -803,6 +803,26 @@ that already has a value follows its `on_replace:` option, as always in Ecto. By
 the client can only change it by sending its `id` along. Use `on_replace: :update` or
 `on_replace: :delete` if clients may replace it.
 
+## Nested records
+
+With `associations:`, `create` also inserts the records of `has_many` and `has_one`
+associations, in the same transaction:
+
+```elixir
+expose MyApp.Blog.Post,
+  actions: [:create],
+  authorize: :none, # or a real authorization handler; required for mutating actions
+  associations: [:comments]
+
+# create_post {"title": "Hello", "comments": [{"body": "First"}, {"body": "Second"}]}
+```
+
+`associations: true` stands for all of them. Each record goes through the `changeset/2` of
+its own schema, and nothing is written when one of them is invalid. `only:`, `except:` and
+`field_authorize:` apply inside the records by field name, so with `only:` the list has to
+include the fields of the nested records. `authorize:` and `scope:` are checked for the
+parent, not for each nested record.
+
 ## Batch operations
 
 Perform multi-record mutations in a single transactional call:

@@ -294,7 +294,7 @@ defmodule Ectomancer.FieldProtectionTest do
           refute "__meta__" in keys(data)
         end
 
-        # `ids` is published as a list of strings.
+        # Strings are accepted for integer keys, too.
         assert {:ok, %{"succeeded" => [%{"record" => %{"name" => "Bob"}}]} = data} =
                  call(server, "batch_destroy_#{many}", %{"ids" => ["2"]})
 

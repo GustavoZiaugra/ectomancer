@@ -739,17 +739,15 @@ if Code.ensure_loaded?(Ecto) do
     @spec map_changeset_errors(Ecto.Changeset.t()) :: %{atom() => [String.t()]}
     def map_changeset_errors(%Ecto.Changeset{} = changeset) do
       Ecto.Changeset.traverse_errors(changeset, fn {msg, opts} ->
-        Regex.replace(~r/%{(\w+)}/, msg, fn placeholder, name ->
-          case Enum.find(opts, fn {key, _value} -> to_string(key) == name end) do
-            {_key, value} -> error_value(value)
-            nil -> placeholder
-          end
-        end)
+        values = Map.new(opts, fn {key, value} -> {to_string(key), value} end)
+        Regex.replace(~r/%{(\w+)}/, msg, &error_value(&1, Map.fetch(values, &2)))
       end)
     end
 
     # Options can be any term, such as the type of an `Ecto.Enum`.
-    defp error_value(value) do
+    defp error_value(placeholder, :error), do: placeholder
+
+    defp error_value(_placeholder, {:ok, value}) do
       if is_list(value) or is_nil(String.Chars.impl_for(value)),
         do: inspect(value),
         else: to_string(value)

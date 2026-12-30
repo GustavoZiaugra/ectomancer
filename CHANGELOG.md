@@ -22,6 +22,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `upsert` does not change the primary key of an existing record.
 - The input schema of list parameters says what their items are.
 - Embeds are objects, or arrays of objects, in the input schema of a tool.
+- `associations:` raises at compile time for names that are not `has_many` or `has_one`
+  associations of the schema.
 
 ### Fixed
 
@@ -70,6 +72,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   primary key.
 - Embeds can be written. Their parameters were published and checked as strings. Without
   a `changeset/2`, a schema with an embed could not be written at all.
+- `expose` compiles with `associations:`, and `create` tools write the nested records.
+- Nested records are linked through the association that was named. With several
+  associations between two schemas, or one that refers to its own schema, the wrong key
+  was set. What a client sends for them goes through their `changeset/2` only, and
+  `Ectomancer.Repo.create/3` accepts string keys for them.
 
 ### Documentation
 

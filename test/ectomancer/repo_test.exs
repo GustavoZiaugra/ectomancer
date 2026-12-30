@@ -928,8 +928,8 @@ defmodule Ectomancer.RepoTest do
 
       schema "assoc_parents" do
         field(:name, :string)
-        has_many(:children, Ectomancer.RepoTest.AssocChild)
-        has_one(:profile, Ectomancer.RepoTest.AssocProfile)
+        has_many(:children, Ectomancer.RepoTest.AssocChild, foreign_key: :parent_id)
+        has_one(:profile, Ectomancer.RepoTest.AssocProfile, foreign_key: :parent_id)
 
         timestamps()
       end
