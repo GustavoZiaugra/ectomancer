@@ -64,7 +64,7 @@ if Code.ensure_loaded?(Igniter) do
         get_mcp_module_path(app_name),
         TemplateRenderer.generate_mcp_module_content(
           selected_schemas,
-          "my-app-mcp",
+          SetupTask.mcp_server_name(app_name),
           "1.0.0",
           namespace,
           include_oban,

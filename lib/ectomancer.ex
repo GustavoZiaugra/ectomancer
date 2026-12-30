@@ -321,7 +321,8 @@ defmodule Ectomancer do
       resources = Enum.reverse(resources)
 
       quote do
-        defmodule Resource.Schemas do
+        # Not `Resource.Schemas`, which is the module of a custom `resource :schemas`
+        defmodule Resource.EctomancerSchemas do
           use Anubis.Server.Component,
             type: :resource,
             uri: "ectomancer://schemas",
@@ -343,7 +344,7 @@ defmodule Ectomancer do
           end
         end
 
-        Anubis.Server.component(Resource.Schemas)
+        Anubis.Server.component(Resource.EctomancerSchemas)
       end
     end
   end

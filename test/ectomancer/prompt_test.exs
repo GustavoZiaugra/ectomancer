@@ -300,7 +300,7 @@ defmodule Ectomancer.PromptTest do
     test "prompts coexist with exposed schemas" do
       assert {:module, _} = Code.ensure_loaded(PromptMCP.Prompt.AnalyzeChurn)
       assert {:module, _} = Code.ensure_loaded(PromptMCP.Resource.TestUser)
-      assert {:module, _} = Code.ensure_loaded(PromptMCP.Resource.Schemas)
+      assert {:module, _} = Code.ensure_loaded(PromptMCP.Resource.EctomancerSchemas)
     end
   end
 

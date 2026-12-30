@@ -322,7 +322,7 @@ defmodule Ectomancer.CustomResourceTest do
     test "custom resources coexist with auto-generated schema resources" do
       assert {:module, _} = Code.ensure_loaded(ResourceMCP.Resource.SystemStatus)
       assert {:module, _} = Code.ensure_loaded(ResourceMCP.Resource.TestAuthor)
-      assert {:module, _} = Code.ensure_loaded(ResourceMCP.Resource.Schemas)
+      assert {:module, _} = Code.ensure_loaded(ResourceMCP.Resource.EctomancerSchemas)
     end
 
     test "Anubis server registers all resources" do

@@ -52,6 +52,13 @@ defmodule Ectomancer.McpProtocolTest do
       read(fn _params, _actor -> {:ok, ~s({"status":"healthy"})} end)
     end
 
+    # Has the name of the generated list of schemas
+    resource :schemas do
+      description("Database schemas")
+      uri("db://schemas")
+      read(fn _params, _actor -> {:ok, "public"} end)
+    end
+
     resource :documentation do
       description("Project documentation files")
       uri("docs://{path}")
@@ -119,6 +126,11 @@ defmodule Ectomancer.McpProtocolTest do
       short = read_json(client, "ectomancer://schemas/short_product")
       assert Enum.map(short["fields"], & &1["name"]) == ["id", "name"]
       assert Enum.map(short["associations"], & &1["name"]) == ["owner"]
+    end
+
+    test "a custom resource can be called schemas", %{client: client} do
+      assert [%{"text" => "public"}] =
+               HTTPClient.read_resource(client, "db://schemas")["result"]["contents"]
     end
 
     test "the list of schemas is registered", %{client: client} do

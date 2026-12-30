@@ -868,6 +868,20 @@ defmodule Ectomancer.DataLayerTest do
                call(EmbedMCP, "upsert_doc", %{"title" => "a", "address" => %{"street" => "Low"}})
     end
 
+    test "can only be filtered on being absent" do
+      call(EmbedMCP, "create_doc", %{"title" => "a", "address" => %{"street" => "Main"}})
+      call(EmbedMCP, "create_doc", %{"title" => "b"})
+
+      assert {:ok, [%{"title" => "b"}]} = call(EmbedMCP, "list_docs", %{"address" => nil})
+
+      for filter <- [%{"address" => %{"street" => "Main"}}, %{"addresses" => []}] do
+        [name] = Map.keys(filter)
+
+        assert {:error, %{code: -32_602, data: %{filter: ^name}}} =
+                 call(EmbedMCP, "list_docs", filter)
+      end
+    end
+
     test "can be written without a changeset/2" do
       assert {:ok, %{"title" => "x", "size" => nil, "addresses" => []}} =
                call(EmbedMCP, "create_plain_doc", %{"title" => "x"})

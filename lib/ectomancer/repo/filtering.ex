@@ -38,6 +38,7 @@ if Code.ensure_loaded?(Ecto) do
     def build_filter_query(schema_module, params, access) do
       Enum.reduce_while(params, {:ok, from(r in schema_module)}, fn {key, value}, {:ok, query} ->
         with {:ok, field, operator} <- resolve_filter(to_string(key), access),
+             :ok <- validate_embed_filter(schema_module, field, value),
              :ok <- validate_filter_value(operator, value) do
           {:cont, {:ok, apply_filter(query, field, operator, value)}}
         else
@@ -65,6 +66,13 @@ if Code.ensure_loaded?(Ecto) do
         FieldAccess.allowed?(access, field) -> {:ok, field, operator}
         true -> {:error, {:field_not_allowed, field}}
       end
+    end
+
+    # Ecto cannot compare an embed with a value
+    defp validate_embed_filter(_schema_module, _field, nil), do: :ok
+
+    defp validate_embed_filter(schema_module, field, _value) do
+      if field in schema_module.__schema__(:embeds), do: :error, else: :ok
     end
 
     defp validate_filter_value(operator, _value) when operator in [:eq, :not], do: :ok
