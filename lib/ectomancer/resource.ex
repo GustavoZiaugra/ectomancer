@@ -186,11 +186,10 @@ defmodule Ectomancer.Resource do
               end
 
               defp check_authorization(actor, action) do
-                case Ectomancer.Authorization.check(actor, action, handler: unquote(auth_handler)) do
-                  :ok -> :ok
-                  {:error, reason} -> {:error, reason}
-                  {:ok, :scoped, _scope} -> {:error, "Resources cannot apply a scope"}
-                end
+                Ectomancer.Authorization.check(actor, action,
+                  handler: unquote(auth_handler),
+                  scopes: false
+                )
               end
             end
           else

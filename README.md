@@ -403,13 +403,19 @@ replaces the schema's `all:` rule. `authorize: :none` on a schema and `authorize
 in a custom tool opt out of the global policy. An `authorize:` option on `expose_routes`
 or `expose_oban_jobs` replaces the global policy.
 
+A global policy can have rules per action too. They apply to every tool with that
+action: `authorize: [all: MyApp.Policies.GlobalPolicy, get: :public]` also makes `GET`
+routes and custom tools named `get_*` public.
+
 > The global policy does **not** cover custom resources and prompts. Give each
 > `resource` its own `authorize`. Prompts have no authorization.
 
 > When a policy returns a scope (`{:ok, :scoped, fun}`), the generated CRUD tools apply
 > it. Custom tools have to do it themselves: write the handler with three arguments,
 > `handle fn params, actor, scope -> ... end`, and pass your query to `scope`, which is
-> `nil` when there is none.
+> `nil` when there is none. Route tools, Oban tools and custom resources cannot apply a
+> scope, so they refuse the call. Give `expose_routes` and `expose_oban_jobs` their own
+> `authorize:` when the global policy returns scopes.
 
 ### Per-schema and per-action rules
 

@@ -99,7 +99,8 @@ if Code.ensure_loaded?(Ecto) do
           unquote(Macro.escape(json_schema)),
           unquote(auth_handler),
           unquote(handler_ast),
-          unquote(parent_auth_handler)
+          unquote(parent_auth_handler),
+          unquote(tool.scopes)
         )
 
         require Anubis.Server
@@ -118,11 +119,14 @@ if Code.ensure_loaded?(Ecto) do
                json_schema_for_clients,
                auth_handler,
                handler_ast,
-               parent_auth_handler \\ nil
+               parent_auth_handler \\ nil,
+               scopes \\ true
              ) do
       has_auth = not is_nil(auth_handler) or not is_nil(parent_auth_handler)
       execute_clause = build_execute_clause(has_auth, handler_ast)
-      auth_clause = build_check_authorization_clause(has_auth, auth_handler, parent_auth_handler)
+
+      auth_clause =
+        build_check_authorization_clause(has_auth, auth_handler, parent_auth_handler, scopes)
 
       quote do
         defmodule unquote(module_name) do
@@ -281,32 +285,21 @@ if Code.ensure_loaded?(Ecto) do
       end
     end
 
-    defp build_check_authorization_clause(true, auth_handler, parent_auth_handler) do
-      if is_nil(parent_auth_handler) do
-        quote do
-          defp check_authorization(actor, action) do
-            Ectomancer.Authorization.check(
-              actor,
-              action,
-              handler: unquote(auth_handler)
-            )
-          end
-        end
-      else
-        quote do
-          defp check_authorization(actor, action) do
-            Ectomancer.Authorization.check(
-              actor,
-              action,
-              handler: unquote(auth_handler),
-              parent_auth: unquote(parent_auth_options(parent_auth_handler))
-            )
-          end
+    defp build_check_authorization_clause(true, auth_handler, parent_auth_handler, scopes) do
+      quote do
+        defp check_authorization(actor, action) do
+          Ectomancer.Authorization.check(
+            actor,
+            action,
+            handler: unquote(auth_handler),
+            parent_auth: unquote(parent_auth_options(parent_auth_handler)),
+            scopes: unquote(scopes)
+          )
         end
       end
     end
 
-    defp build_check_authorization_clause(false, _auth_handler, _parent_auth_handler) do
+    defp build_check_authorization_clause(false, _auth_handler, _parent_auth_handler, _scopes) do
       quote do
         defp check_authorization(_actor, _action), do: :ok
       end
@@ -355,6 +348,7 @@ if Code.ensure_loaded?(Ecto) do
         parent_auth: nil,
         public: false,
         generated_action: nil,
+        scopes: true,
         reject_unknown_params: false,
         handler: quote(do: fn _, _ -> {:ok, nil} end)
       }
@@ -380,8 +374,10 @@ if Code.ensure_loaded?(Ecto) do
         {:handle, _, [handler]} ->
           %{tool | handler: handler}
 
-        {:__generated_tool__, _, [action]} ->
-          %{tool | generated_action: action}
+        # With `scopes: false`, the tool cannot apply a row scope and refuses the call
+        # when a policy returns one
+        {:__generated_tool__, _, [action, [scopes: scopes]]} ->
+          %{tool | generated_action: action, scopes: scopes}
 
         # Set by `Ectomancer.Expose.Params` for tools where dropping an unknown
         # argument would change what the call means.
@@ -786,7 +782,8 @@ else
                _json_schema,
                _auth_handler,
                _handler_ast,
-               _parent_auth_handler \\ nil
+               _parent_auth_handler \\ nil,
+               _scopes \\ true
              ) do
       quote do
       end
