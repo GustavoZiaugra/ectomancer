@@ -741,7 +741,34 @@ if Code.ensure_loaded?(Ecto) do
 
           def description, do: "Schema metadata for #{unquote(resource_name)}"
 
+          @doc false
+          def __readable_by__(actor) do
+            Ectomancer.Authorization.any_allowed?(
+              actor,
+              unquote(authorization_checks(config)),
+              unquote(resource_uri)
+            )
+          end
+
           def read(_params, frame) do
+            actor = frame.assigns[:ectomancer_actor]
+
+            if __readable_by__(actor) do
+              read_metadata(frame)
+            else
+              Ectomancer.Telemetry.auth_denied(actor, :read, __MODULE__)
+
+              error = %Anubis.MCP.Error{
+                code: -32_001,
+                message: "Unauthorized: no access to the tools of this schema",
+                data: %{}
+              }
+
+              {:error, error, frame}
+            end
+          end
+
+          defp read_metadata(frame) do
             metadata = %{
               "name" => unquote(resource_name),
               "module" => unquote(schema_module_str),
@@ -762,7 +789,21 @@ if Code.ensure_loaded?(Ecto) do
 
         require Anubis.Server
         Anubis.Server.component(unquote(module_name))
-        @ectomancer_resources unquote(Macro.escape(resource_entry))
+        @ectomancer_resources {unquote(module_name), unquote(Macro.escape(resource_entry))}
+      end
+    end
+
+    # What `Authorization.any_allowed?/3` needs to know about the tools of a schema.
+    # Without tools, the default rules decide.
+    defp authorization_checks(config) do
+      actions = if config.actions == [], do: [:read], else: config.actions
+
+      for {{handler, server_handler}, actions} <-
+            Enum.group_by(actions, &effective_handlers(&1, config)) do
+        quote do
+          {unquote(actions),
+           [handler: unquote(handler), parent_auth: [handler: unquote(server_handler)]]}
+        end
       end
     end
 
@@ -792,10 +833,27 @@ if Code.ensure_loaded?(Ecto) do
     end
 
     defp generate_authorization_block(action, config) do
-      per_auth = config.authorization
-      parent_auth = config.parent_authorization
-      explicit_authorize = config.explicit_authorize
-      do_generate_authorization_block(per_auth, parent_auth, action, explicit_authorize)
+      case effective_handlers(action, config) do
+        {nil, nil} -> quote(do: authorize(:none))
+        {nil, server_handler} -> generate_single_auth(server_handler)
+        {handler, nil} -> generate_single_auth(handler)
+        {handler, server_handler} -> generate_cascade_auth(handler, server_handler)
+      end
+    end
+
+    # The handlers of the schema and of the server for an action. Both must pass.
+    #
+    # An explicit public opt-out at schema level (`authorize: :none/:public` or
+    # `authorize: [all: :none]`) also skips the server's handler. Only the raw option
+    # counts: an explicit `authorize: nil` must NOT opt out. Per-action `:none`/`:public`
+    # does NOT skip the server's handler either: all levels must pass.
+    defp effective_handlers(action, config) do
+      handler = get_effective_handler(config.authorization, action)
+      server_handler = get_effective_handler(config.parent_authorization, action)
+
+      if is_nil(handler) and public_opt?(config.explicit_authorize),
+        do: {nil, nil},
+        else: {handler, server_handler}
     end
 
     defp get_effective_handler(nil, _action), do: nil
@@ -811,34 +869,6 @@ if Code.ensure_loaded?(Ecto) do
     end
 
     defp get_effective_handler(%{global: global}, _action), do: global
-
-    defp do_generate_authorization_block(auth_config, parent_auth, action, explicit_authorize) do
-      per_handler = get_effective_handler(auth_config, action)
-      global_handler = get_effective_handler(parent_auth, action)
-
-      cond do
-        is_nil(per_handler) and is_nil(global_handler) ->
-          quote(do: authorize(:none))
-
-        # Explicit public opt-out at schema level (`authorize: :none/:public`
-        # or `authorize: [all: :none]`) → public, skipping global. Only the
-        # raw option value counts: an explicit `authorize: nil` must NOT
-        # opt out — it falls through to the global handler below. Per-action
-        # `:none`/`:public` does NOT skip global: cascade applies (all levels
-        # must pass).
-        is_nil(per_handler) and public_opt?(explicit_authorize) ->
-          quote(do: authorize(:none))
-
-        is_nil(per_handler) ->
-          generate_single_auth(global_handler)
-
-        is_nil(global_handler) ->
-          generate_single_auth(per_handler)
-
-        true ->
-          generate_cascade_auth(per_handler, global_handler)
-      end
-    end
 
     defp generate_single_auth(:none), do: quote(do: authorize(:none))
     defp generate_single_auth(:public), do: quote(do: authorize(:none))

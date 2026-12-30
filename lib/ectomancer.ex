@@ -84,9 +84,9 @@ defmodule Ectomancer do
   ### Whole Server
       use Ectomancer, authorize: MyApp.Policies.GlobalPolicy
 
-  This applies to schemas, custom tools, routes and Oban tools. It does not apply to
-  custom resources and prompts: give each resource its own `authorize`. Prompts have
-  no authorization. Anubis components that you write and register yourself have to
+  This applies to schemas and their metadata, custom tools, routes and Oban tools. It
+  does not apply to custom resources and prompts: give each resource its own
+  `authorize`. Prompts have no authorization. Anubis components that you write and register yourself have to
   check the actor themselves.
 
   ### Public Access
@@ -331,10 +331,15 @@ defmodule Ectomancer do
 
           @moduledoc "Available Schemas"
 
-          def description, do: "Lists all available schemas in this Ectomancer server"
+          def description, do: "Lists the schemas in this Ectomancer server that you can use"
 
           def read(_params, frame) do
-            schemas_list = unquote(Macro.escape(resources))
+            actor = frame.assigns[:ectomancer_actor]
+
+            schemas_list =
+              for {module, entry} <- unquote(Macro.escape(resources)),
+                  module.__readable_by__(actor),
+                  do: entry
 
             {:reply,
              %Anubis.Server.Response{
