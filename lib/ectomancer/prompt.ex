@@ -22,7 +22,7 @@ defmodule Ectomancer.Prompt do
                 role: "user",
                 content: %{
                   type: "text",
-                  text: "Using the list_users tool, analyze churn over the last \#{args.days} days with threshold \#{args.threshold}..."
+                  text: "Using the list_users tool, analyze churn over the last \#{args["days"]} days with threshold \#{args["threshold"]}..."
                 }
               }
             ]
@@ -65,7 +65,8 @@ defmodule Ectomancer.Prompt do
     - `:required` — Whether the argument is required (default: `false`)
     - `:description` — Description of the argument
     - `:default` — Default value if not provided
-    - `:enum` — List of allowed values
+    - `:enum` — List of allowed values. Any other value is refused. For lists and arrays,
+      it applies to each element
   - `messages/1` — Callback `fn args -> [...] end` that returns a list of message maps
     Each message is `%{role: "user"|"assistant"|"system", content: %{type: "text", text: "..."}}`
 
@@ -74,8 +75,14 @@ defmodule Ectomancer.Prompt do
   Arguments support the following types: `:string`, `:integer`, `:float`, `:boolean`,
   `:list`, `:map`, and arrays (`{:array, inner_type}`).
 
-  Arguments with `required: true` will be validated by Anubis MCP before calling
-  the `messages` callback. Missing required arguments will return a protocol error.
+  Arguments are validated before the `messages` callback is called. A missing required
+  argument or a value of the wrong type returns a protocol error.
+
+  MCP clients send every prompt argument as a string, so strings are cast to the type of
+  the argument: `"30"` for `:integer`, `"0.1"` for `:float`, `"true"` for `:boolean`, and
+  JSON such as `"[1, 2]"` for lists, maps and arrays. The callback receives a map with
+  string keys. Optional arguments without a default that the client did not send are not
+  in the map.
 
   ## Response Format
 
@@ -86,6 +93,8 @@ defmodule Ectomancer.Prompt do
   The generated module wraps these messages in an `Anubis.Server.Response` struct
   with `type: :prompt` for proper MCP protocol encoding.
   """
+
+  alias Ectomancer.ParamType
 
   @doc """
   Defines a new prompt within an Ectomancer module.
@@ -118,11 +127,14 @@ defmodule Ectomancer.Prompt do
       prompt_module_name =
         Module.concat(__MODULE__, "Prompt.#{Macro.camelize(unquote(prompt_name_str))}")
 
+      # Evaluated here, where the attributes of the server module are available
+      prompt_arguments = unquote(arguments)
+
       Ectomancer.Prompt.define_prompt_module(
         prompt_module_name,
         unquote(prompt_name_str),
         unquote(Macro.escape(description)),
-        unquote(Macro.escape(arguments)),
+        prompt_arguments,
         unquote(messages_ast)
       )
 
@@ -144,8 +156,9 @@ defmodule Ectomancer.Prompt do
       defmodule unquote(module_name) do
         @moduledoc unquote(description)
         @prompt_name unquote(prompt_name)
-        @arguments unquote(arguments)
-        @raw_schema Ectomancer.Prompt.build_prompt_schema(unquote(arguments))
+        @argument_definitions unquote(arguments)
+        @arguments Enum.map(@argument_definitions, &Map.delete(&1, "_type"))
+        @raw_schema Ectomancer.Prompt.build_prompt_schema(@argument_definitions)
         @messages_fn unquote(messages_ast)
 
         require Logger
@@ -159,7 +172,10 @@ defmodule Ectomancer.Prompt do
         # Anubis >= 2.1 builds the input validator from `mcp_schema/1` when
         # exported. Without it prompt arguments are dropped before the
         # messages callback runs.
-        def mcp_schema(params), do: Peri.validate(__mcp_raw_schema__(), params)
+        def mcp_schema(params) do
+          params = Ectomancer.Prompt.cast_arguments(@argument_definitions, params)
+          Peri.validate(__mcp_raw_schema__(), params)
+        end
 
         def arguments do
           @arguments
@@ -265,54 +281,50 @@ defmodule Ectomancer.Prompt do
     )
   end
 
+  # Returns code: options such as `enum: ~w(a b)` or `default: -1` are expressions
   defp build_argument_def(name, type, opts) do
-    arg_name = to_string(name)
+    options =
+      for key <- [:default, :enum], not is_nil(opts[key]), do: {to_string(key), opts[key]}
 
-    arg = %{
-      "name" => arg_name,
-      "description" => opts[:description] || "",
-      "required" => opts[:required] || false,
-      "_type" => type,
-      "_name" => name
-    }
+    definition = [
+      {"name", to_string(name)},
+      {"description", opts[:description] || ""},
+      {"required", opts[:required] || false},
+      {"_type", type}
+    ]
 
-    arg =
-      if opts[:default] do
-        Map.put(arg, "default", opts[:default])
-      else
-        arg
-      end
-
-    arg =
-      if opts[:enum] do
-        Map.put(arg, "enum", opts[:enum])
-      else
-        arg
-      end
-
-    arg
+    {:%{}, [], definition ++ options}
   end
 
   @doc false
   def build_prompt_schema(arguments) do
-    Enum.reduce(arguments, %{}, fn arg, acc ->
-      name = arg["name"]
-      type = arg["_type"]
-      required = arg["required"]
-
-      peri_type = prompt_type_to_peri(type)
-      field_type = if required, do: {:required, peri_type}, else: peri_type
-      Map.put(acc, name, field_type)
+    Map.new(arguments, fn arg ->
+      peri_type = prompt_type_to_peri(arg["_type"], arg["enum"])
+      {arg["name"], if(arg["required"], do: {:required, peri_type}, else: peri_type)}
     end)
   end
 
-  defp prompt_type_to_peri(:string), do: :string
-  defp prompt_type_to_peri(:integer), do: :integer
-  defp prompt_type_to_peri(:float), do: :float
-  defp prompt_type_to_peri(:boolean), do: :boolean
-  defp prompt_type_to_peri(:list), do: {:list, :string}
-  defp prompt_type_to_peri(:map), do: :map
-  defp prompt_type_to_peri(_), do: :string
+  @doc false
+  def cast_arguments(arguments, params) when is_map(params) do
+    Enum.reduce(arguments, params, fn %{"name" => name, "_type" => type}, params ->
+      case params do
+        %{^name => value} -> %{params | name => ParamType.cast(type, value)}
+        _ -> params
+      end
+    end)
+  end
+
+  def cast_arguments(_arguments, params), do: params
+
+  defp prompt_type_to_peri(:list, enum), do: {:list, prompt_type_to_peri(:string, enum)}
+  defp prompt_type_to_peri({:array, type}, enum), do: {:list, prompt_type_to_peri(type, enum)}
+
+  defp prompt_type_to_peri(type, nil) when type in [:string, :integer, :boolean, :map], do: type
+  defp prompt_type_to_peri(:float, nil), do: {:custom, {ParamType, :number}}
+  defp prompt_type_to_peri(_type, nil), do: :string
+
+  defp prompt_type_to_peri(:string, enum), do: {:enum, Enum.map(enum, &to_string/1)}
+  defp prompt_type_to_peri(type, enum), do: {:enum, Enum.map(enum, &ParamType.cast(type, &1))}
 
   @doc false
   def flatten_block_items(items) do

@@ -43,7 +43,8 @@ defmodule Ectomancer.HTTPClient do
   @doc "Reads a resource and returns the decoded JSON-RPC response."
   def read_resource(client, uri), do: request(client, "resources/read", %{"uri" => uri})
 
-  defp request(client, method, params) do
+  @doc "Sends any request and returns the decoded JSON-RPC response."
+  def request(client, method, params \\ %{}) do
     message = %{"jsonrpc" => "2.0", "id" => 1, "method" => method, "params" => params}
     client |> post(message) |> Map.fetch!(:resp_body) |> decode()
   end
