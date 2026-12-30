@@ -261,6 +261,9 @@ defmodule Ectomancer do
     Ectomancer.store_global_auth(__CALLER__.module, global_auth)
 
     quote do
+      # Has to run before the hook of `Anubis.Server`, which collects the components
+      @before_compile Ectomancer
+
       use Anubis.Server,
         name: Keyword.get(unquote(opts), :name, "ectomancer-server"),
         version: Keyword.get(unquote(opts), :version, "0.1.0"),
@@ -268,7 +271,6 @@ defmodule Ectomancer do
 
       Module.register_attribute(__MODULE__, :ectomancer_resources, accumulate: true)
 
-      @before_compile Ectomancer
       @after_compile Ectomancer
 
       @ectomancer_rate_limit Ectomancer.RateLimiter.parse_limit!(
@@ -331,9 +333,7 @@ defmodule Ectomancer do
             {:reply,
              %Anubis.Server.Response{
                type: :resource,
-               content: [
-                 %{"type" => "text", "text" => Jason.encode!(%{"schemas" => schemas_list})}
-               ]
+               contents: %{"text" => Jason.encode!(%{"schemas" => schemas_list})}
              }, frame}
           end
         end

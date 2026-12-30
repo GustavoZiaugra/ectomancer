@@ -203,7 +203,7 @@ defmodule Ectomancer.PolicyModuleTest do
       resource = Module.concat(server, "Resource.Metrics")
       assert {:error, %{code: -32_001}, _} = resource.read(%{}, frame(:user))
       assert {:reply, response, _} = resource.read(%{}, frame(:admin))
-      assert [%{"text" => "protected"}] = response.content
+      assert %{"text" => "protected"} = response.contents
     end
 
     test "a policy that returns a scope is refused, because a resource cannot apply it" do

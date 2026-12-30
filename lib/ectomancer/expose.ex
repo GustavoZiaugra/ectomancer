@@ -697,7 +697,9 @@ if Code.ensure_loaded?(Ecto) do
         end)
 
       assocs_meta =
-        Enum.map(introspection.associations, fn assoc ->
+        introspection.associations
+        |> Enum.filter(&show_association?(&1.field, config.field_access))
+        |> Enum.map(fn assoc ->
           %{
             "name" => Atom.to_string(assoc.field),
             "type" => Atom.to_string(assoc.cardinality),
@@ -742,7 +744,7 @@ if Code.ensure_loaded?(Ecto) do
             {:reply,
              %Anubis.Server.Response{
                type: :resource,
-               content: [%{"type" => "text", "text" => Jason.encode!(metadata)}]
+               contents: %{"text" => Jason.encode!(metadata)}
              }, frame}
           end
         end
@@ -751,6 +753,12 @@ if Code.ensure_loaded?(Ecto) do
         Anubis.Server.component(unquote(module_name))
         @ectomancer_resources unquote(Macro.escape(resource_entry))
       end
+    end
+
+    # The metadata does not name an association that `only:` or `except:` hides
+    defp show_association?(name, access) do
+      name not in access.except and
+        (is_nil(access.only) or name in access.only or name in access.associations)
     end
 
     defp generate_tool(action, config, tool_name) do
