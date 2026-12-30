@@ -27,7 +27,5 @@ defmodule Ectomancer.Server do
       actor = Ectomancer.Server.get_actor(frame)
   """
   @spec get_actor(Frame.t()) :: any()
-  def get_actor(frame) do
-    get_in(frame, [:assigns, :ectomancer_actor])
-  end
+  def get_actor(%{assigns: assigns}), do: assigns[:ectomancer_actor]
 end
