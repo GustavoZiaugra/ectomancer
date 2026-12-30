@@ -202,6 +202,16 @@ if Code.ensure_loaded?(Ecto) do
 
                   {:reply, response, frame}
 
+                # An error the client can act on, such as an HTTP error status
+                {:tool_error, text} ->
+                  response = %Anubis.Server.Response{
+                    type: :tool,
+                    isError: true,
+                    content: [%{"type" => "text", "text" => text}]
+                  }
+
+                  {:reply, response, frame}
+
                 {:error, reason} ->
                   {code, message, data} = Ectomancer.Tool.format_error(reason)
                   error = %Anubis.MCP.Error{code: code, message: message, data: data}

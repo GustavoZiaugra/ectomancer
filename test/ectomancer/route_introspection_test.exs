@@ -8,6 +8,7 @@ defmodule Ectomancer.RouteIntrospectionTest do
   def call_execute(mod, params, frame), do: apply(mod, :execute, [params, frame])
 
   defmodule UserController do
+    use Phoenix.Controller, formats: [:json]
     import Plug.Conn
     def index(conn, _params), do: send_resp(conn, 200, "[]")
     def show(conn, _params), do: send_resp(conn, 200, "{}")
@@ -17,6 +18,7 @@ defmodule Ectomancer.RouteIntrospectionTest do
   end
 
   defmodule CrudController do
+    use Phoenix.Controller, formats: [:json]
     import Plug.Conn
     def index(conn, _opts), do: send_resp(conn, 200, "index")
     def show(conn, _opts), do: send_resp(conn, 200, "show")
@@ -389,15 +391,13 @@ defmodule Ectomancer.RouteIntrospectionTest do
   describe "expose_routes controller execution" do
     test "generated CRUD tools have correct metadata and execute controllers" do
       defmodule CrudRouter do
-        def __routes__ do
-          [
-            {"/users", {"GET", CrudController, :index, []}},
-            {"/users", {"POST", CrudController, :create, []}},
-            {"/users/:id", {"GET", CrudController, :show, []}},
-            {"/users/:id", {"PUT", CrudController, :update, []}},
-            {"/users/:id", {"DELETE", CrudController, :destroy, []}}
-          ]
-        end
+        use Phoenix.Router, helpers: false
+
+        get("/users", CrudController, :index)
+        post("/users", CrudController, :create)
+        get("/users/:id", CrudController, :show)
+        put("/users/:id", CrudController, :update)
+        delete("/users/:id", CrudController, :destroy)
       end
 
       defmodule CrudMCP do
@@ -465,53 +465,43 @@ defmodule Ectomancer.RouteIntrospectionTest do
     end
   end
 
-  describe "format_controller_result/1" do
+  describe "execute_route/4 results" do
+    defmodule ResultController do
+      use Phoenix.Controller, formats: [:json]
+
+      def created(conn, _params), do: Plug.Conn.send_resp(conn, 201, "")
+      def unsent(conn, _params), do: conn
+      def string(_conn, _params), do: "custom result"
+      def map(_conn, _params), do: %{key: "value"}
+      def list(_conn, _params), do: [1, 2, 3]
+      def none(_conn, _params), do: nil
+      def error(_conn, _params), do: {:error, "oops"}
+    end
+
+    defmodule ResultRouter do
+      use Phoenix.Router, helpers: false
+
+      for action <- [:created, :unsent, :string, :map, :list, :none, :error] do
+        get("/#{action}", ResultController, action)
+      end
+    end
+
+    defp result(action) do
+      route = {"GET", "/#{action}", ResultController, action}
+      RouteIntrospection.execute_route(ResultRouter, route, %{}, nil)
+    end
+
     test "formats sent connection" do
-      conn = Plug.Test.conn(:get, "/") |> Plug.Conn.send_resp(201, "")
-      {:ok, msg} = RouteIntrospection.format_controller_result(conn)
-
-      assert msg =~ "201"
-      assert msg =~ "successfully"
+      assert result(:created) == {:ok, "Status: 201"}
     end
 
-    test "formats unsent connection" do
-      conn = Plug.Test.conn(:get, "/")
-      {:ok, msg} = RouteIntrospection.format_controller_result(conn)
-
-      assert msg =~ "200"
-    end
-
-    test "formats non-conn result" do
-      {:ok, msg} = RouteIntrospection.format_controller_result("custom result")
-
-      assert msg =~ "custom result"
-    end
-
-    test "formats map responses" do
-      {:ok, msg} = RouteIntrospection.format_controller_result(%{key: "value"})
-
-      assert msg =~ "200"
-      assert msg =~ "key"
-    end
-
-    test "formats list responses" do
-      {:ok, msg} = RouteIntrospection.format_controller_result([1, 2, 3])
-
-      assert msg =~ "200"
-    end
-
-    test "formats nil responses" do
-      {:ok, msg} = RouteIntrospection.format_controller_result(nil)
-
-      assert msg =~ "200"
-      assert msg =~ "nil"
-    end
-
-    test "formats error tuples without leaking the reason" do
-      {:ok, msg} = RouteIntrospection.format_controller_result({:error, "oops"})
-
-      assert msg =~ "500"
-      refute msg =~ "oops"
+    # As over HTTP, an action must send a response. What it returned instead is
+    # logged and not shown to the client.
+    @tag :capture_log
+    test "anything but a sent connection is an error" do
+      for action <- [:unsent, :string, :map, :list, :none, :error] do
+        assert result(action) == {:error, "Controller error"}
+      end
     end
   end
 
@@ -575,9 +565,8 @@ defmodule Ectomancer.RouteIntrospectionTest do
 
     test "per-route explicit auth overrides global" do
       defmodule OverrideRouteRouter do
-        def __routes__ do
-          [{"/users", {"GET", UserController, :index, []}}]
-        end
+        use Phoenix.Router, helpers: false
+        get("/users", UserController, :index)
       end
 
       defmodule OverrideRouteMCP do
@@ -605,9 +594,8 @@ defmodule Ectomancer.RouteIntrospectionTest do
 
     test "per-route :none overrides global auth" do
       defmodule NoneRouteRouter do
-        def __routes__ do
-          [{"/users", {"GET", UserController, :index, []}}]
-        end
+        use Phoenix.Router, helpers: false
+        get("/users", UserController, :index)
       end
 
       defmodule NoneRouteMCP do
@@ -635,15 +623,16 @@ defmodule Ectomancer.RouteIntrospectionTest do
 
     test "per-route auth without global restricts access" do
       defmodule PerRouteController do
+        use Phoenix.Controller, formats: [:json]
+
         def index(conn, _opts) do
           Plug.Conn.send_resp(conn, 200, "ok")
         end
       end
 
       defmodule PerRouteRouter do
-        def __routes__ do
-          [{"/users", {"GET", PerRouteController, :index, []}}]
-        end
+        use Phoenix.Router, helpers: false
+        get("/users", PerRouteController, :index)
       end
 
       defmodule PerRouteMCP do
@@ -667,17 +656,17 @@ defmodule Ectomancer.RouteIntrospectionTest do
     end
   end
 
-  describe "build_url_with_params/2" do
+  describe "build_request_path/2" do
     test "replaces path params with values" do
-      {url, _} = RouteIntrospection.build_url_with_params("/users/:id", %{"id" => "42"})
+      assert RouteIntrospection.build_request_path("/users/:id", %{"id" => "42"}) ==
+               {:ok, "/users/42"}
 
-      assert url == "/users/42"
+      assert RouteIntrospection.build_request_path("/", %{}) == {:ok, "/"}
     end
 
-    test "handles missing param values" do
-      {url, _} = RouteIntrospection.build_url_with_params("/users/:id", %{})
-
-      assert url == "/users/:id"
+    test "missing param values are refused" do
+      assert {:tool_error, message} = RouteIntrospection.build_request_path("/users/:id", %{})
+      assert message =~ "id"
     end
   end
 
