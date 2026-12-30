@@ -26,6 +26,16 @@ defmodule Ectomancer.Plug.WebSocketTest do
       description("Always fails")
       handle(fn _params, _actor -> {:error, "it broke"} end)
     end
+
+    tool :slow do
+      description("Takes a while")
+      param(:ms, :integer, required: true)
+
+      handle(fn %{"ms" => ms}, _actor ->
+        Process.sleep(ms)
+        {:ok, "slept"}
+      end)
+    end
   end
 
   defmodule Endpoint do
@@ -55,7 +65,7 @@ defmodule Ectomancer.Plug.WebSocketTest do
     state = open_session()
 
     assert %{"tools" => tools} = request(state, 2, "tools/list")["result"]
-    assert tools |> Enum.map(& &1["name"]) |> Enum.sort() == ["broken", "whoami"]
+    assert tools |> Enum.map(& &1["name"]) |> Enum.sort() == ["broken", "slow", "whoami"]
 
     assert %{"message" => "hi", "actor" => nil} = call_whoami(state, 3)
   end
@@ -120,6 +130,27 @@ defmodule Ectomancer.Plug.WebSocketTest do
     end
 
     assert %{"message" => "hi"} = call_whoami(state, 4)
+  end
+
+  test "answers a tool call that takes too long with an error and keeps the session" do
+    state = %{open_session() | timeout: 50}
+    response = request(state, 2, "tools/call", %{name: "slow", arguments: %{ms: 300}})
+
+    assert %{"id" => 2, "error" => %{"code" => -32_603, "data" => %{"message" => text}}} =
+             response
+
+    assert text =~ "50 ms"
+
+    assert %{"message" => "hi"} = call_whoami(%{state | timeout: 5_000}, 3)
+    refute_received _late_reply
+  end
+
+  test "still ends the connection when the session is gone" do
+    state = open_session()
+    GenServer.stop(state.session_pid)
+    message = ~s({"jsonrpc":"2.0","id":2,"method":"ping"})
+
+    assert {:noproc, _} = catch_exit(WebSocket.handle_in({message, opcode: :text}, state))
   end
 
   test "answers messages it cannot accept with a JSON-RPC error" do
