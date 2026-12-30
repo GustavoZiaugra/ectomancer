@@ -12,7 +12,7 @@ if Code.ensure_loaded?(Oban) do
           use Ectomancer, authorize: fn actor, _ -> actor.role == :admin end
 
           # Expose all Oban job management tools (authorized via the server-level policy)
-          expose_oban_jobs
+          expose_oban_jobs()
 
           # Or with a namespace prefix
           expose_oban_jobs(namespace: :background)
@@ -23,11 +23,14 @@ if Code.ensure_loaded?(Oban) do
 
     When Oban is available in the parent application, this macro generates:
 
-      * `list_oban_queues` - List all configured queues with job statistics
+      * `list_oban_queues` - List all queues with job statistics: the ones that the Oban
+        instance of this node is configured to run, and any other queue that has jobs
       * `get_queue_depth` - Get job count for a specific queue
       * `list_stuck_jobs` - List executing jobs (optionally filterable)
-      * `retry_job` - Retry a job by ID
-      * `cancel_job` - Cancel/delete a job by ID
+      * `retry_job` - Retry a failed or discarded job by ID, as `Oban.retry_all_jobs/2`
+        does. A job without attempts left gets one more
+      * `cancel_job` - Cancel a job by ID, as `Oban.cancel_job/2` does. A running job is
+        stopped. The job stays in the database as `cancelled` until Oban prunes it
 
     ## Optional Dependency
 
@@ -41,6 +44,14 @@ if Code.ensure_loaded?(Oban) do
       * An Ecto repo configured in the parent application
       * Oban tables migrated in the database
       * Oban started in the application supervision tree
+
+    When your Oban instance has a `:name`, pass it on:
+
+        expose_oban_jobs(name: MyApp.Oban)
+
+    Without a running instance the tools still read the jobs, and retry or cancel jobs
+    that are not executing. A job that is executing can then not be cancelled, and
+    idle queues are not listed.
 
     ## Authorization
 
@@ -86,6 +97,7 @@ if Code.ensure_loaded?(Oban) do
 
       * `:namespace` - Prefix tool names with namespace (e.g., `:background` → `background_list_oban_queues`)
       * `:authorize` - Authorization configuration (function, policy module, or action-specific rules)
+      * `:name` - Name of the Oban instance (default: `Oban`)
 
     ## Examples
 
@@ -115,7 +127,7 @@ if Code.ensure_loaded?(Oban) do
 
         validate_mutating_authorized!(opts[:authorize], global_auth_raw, auth_config)
 
-        generate_oban_tools(namespace, auth_config)
+        generate_oban_tools(namespace, Keyword.get(opts, :name, Oban), auth_config)
       else
         quote do
           :ok
@@ -174,9 +186,13 @@ if Code.ensure_loaded?(Oban) do
 
     defp resolve_oban_handler(action, auth_config), do: Map.fetch!(auth_config, action)
 
-    defp generate_oban_tools(namespace, auth_config) do
+    defp generate_oban_tools(namespace, name, auth_config) do
       tools = [
-        generate_list_queues_tool(namespace, resolve_oban_handler(:list_queues, auth_config)),
+        generate_list_queues_tool(
+          namespace,
+          name,
+          resolve_oban_handler(:list_queues, auth_config)
+        ),
         generate_get_queue_depth_tool(
           namespace,
           resolve_oban_handler(:get_queue_depth, auth_config)
@@ -185,8 +201,8 @@ if Code.ensure_loaded?(Oban) do
           namespace,
           resolve_oban_handler(:list_stuck_jobs, auth_config)
         ),
-        generate_retry_job_tool(namespace, resolve_oban_handler(:retry_job, auth_config)),
-        generate_cancel_job_tool(namespace, resolve_oban_handler(:cancel_job, auth_config))
+        generate_retry_job_tool(namespace, name, resolve_oban_handler(:retry_job, auth_config)),
+        generate_cancel_job_tool(namespace, name, resolve_oban_handler(:cancel_job, auth_config))
       ]
 
       quote do
@@ -210,7 +226,7 @@ if Code.ensure_loaded?(Oban) do
       Ectomancer.Authorization.authorize_to_ast(handler)
     end
 
-    defp generate_list_queues_tool(namespace, auth_handler) do
+    defp generate_list_queues_tool(namespace, name, auth_handler) do
       tool_name = build_tool_name("list_oban_queues", namespace)
 
       quote do
@@ -220,7 +236,7 @@ if Code.ensure_loaded?(Oban) do
           __generated_tool__(:list_queues, scopes: false)
 
           handle(fn _params, _actor ->
-            Queries.list_queues()
+            Queries.list_queues(unquote(name))
           end)
         end
       end
@@ -274,7 +290,7 @@ if Code.ensure_loaded?(Oban) do
       end
     end
 
-    defp generate_retry_job_tool(namespace, auth_handler) do
+    defp generate_retry_job_tool(namespace, name, auth_handler) do
       tool_name = build_tool_name("retry_job", namespace)
 
       quote do
@@ -286,25 +302,25 @@ if Code.ensure_loaded?(Oban) do
 
           handle(fn params, _actor ->
             job_id = params["job_id"] || params[:job_id]
-            Queries.retry_job(job_id)
+            Queries.retry_job(job_id, unquote(name))
           end)
         end
       end
     end
 
-    defp generate_cancel_job_tool(namespace, auth_handler) do
+    defp generate_cancel_job_tool(namespace, name, auth_handler) do
       tool_name = build_tool_name("cancel_job", namespace)
 
       quote do
         tool unquote(tool_name) do
-          description("Cancel or delete an Oban job by ID")
+          description("Cancel an Oban job by ID, also while it is running")
           param(:job_id, :integer, required: true)
           unquote(oban_authorize_call(auth_handler))
           __generated_tool__(:cancel_job, scopes: false)
 
           handle(fn params, _actor ->
             job_id = params["job_id"] || params[:job_id]
-            Queries.cancel_job(job_id)
+            Queries.cancel_job(job_id, unquote(name))
           end)
         end
       end

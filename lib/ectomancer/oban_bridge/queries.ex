@@ -8,7 +8,10 @@ if Code.ensure_loaded?(Oban) do
 
     require Logger
 
-    def list_queues do
+    # Tools take the name of the Oban instance. The defaults are for the instance that
+    # `{Oban, config}` starts without a `:name`.
+
+    def list_queues(name \\ Oban) do
       _ = repo()
 
       try do
@@ -38,13 +41,31 @@ if Code.ensure_loaded?(Oban) do
             }
           end)
 
-        {:ok, %{queues: formatted}}
+        {:ok, %{queues: with_idle_queues(formatted, name)}}
       rescue
         e ->
           log_query_error(:list_queues, e, __STACKTRACE__)
           {:error, "Failed to list queues"}
       end
     end
+
+    # Queues without jobs have no rows to count
+    defp with_idle_queues(queues, name) do
+      idle =
+        for queue <- configured_queues(name), Enum.all?(queues, &(&1.queue != queue)) do
+          %{queue: queue, total: 0, executing: 0, available: 0, retryable: 0, discarded: 0}
+        end
+
+      Enum.sort_by(queues ++ idle, & &1.queue)
+    end
+
+    defp configured_queues(name) do
+      if running?(name),
+        do: Enum.map(Oban.config(name).queues, fn {queue, _opts} -> to_string(queue) end),
+        else: []
+    end
+
+    defp running?(name), do: is_pid(Oban.whereis(name))
 
     def get_queue_depth(queue_name) when is_binary(queue_name) do
       _ = repo()
@@ -149,20 +170,19 @@ if Code.ensure_loaded?(Oban) do
       end
     end
 
-    def retry_job(job_id) when is_integer(job_id) do
+    def retry_job(job_id, name \\ Oban)
+
+    def retry_job(job_id, name) when is_integer(job_id) do
       _ = repo()
 
       try do
-        {count, _} =
-          Oban.Job
-          |> where([j], j.id == ^job_id)
-          |> where([j], j.state in ["retryable", "discarded"])
-          |> repo_update_all(set: [state: "available", scheduled_at: DateTime.utc_now()])
-
-        if count > 0 do
-          {:ok, %{message: "Job #{job_id} scheduled for retry", job_id: job_id}}
-        else
-          {:error, "Job #{job_id} not found or not in retryable/discarded state"}
+        Oban.Job
+        |> where([j], j.id == ^job_id)
+        |> where([j], j.state in ["retryable", "discarded"])
+        |> retry_all(name)
+        |> case do
+          0 -> {:error, "Job #{job_id} not found or not in retryable/discarded state"}
+          _ -> {:ok, %{message: "Job #{job_id} scheduled for retry", job_id: job_id}}
         end
       rescue
         e ->
@@ -171,22 +191,50 @@ if Code.ensure_loaded?(Oban) do
       end
     end
 
-    def retry_job(_), do: {:error, "job_id must be an integer"}
+    def retry_job(_, _name), do: {:error, "job_id must be an integer"}
 
-    def cancel_job(job_id) when is_integer(job_id) do
+    defp retry_all(query, name) do
+      if running?(name) do
+        {:ok, count} = Oban.retry_all_jobs(name, query)
+        count
+      else
+        # What Oban does. It never runs a job that has no attempts left
+        {count, _} =
+          query
+          |> update([j],
+            set: [
+              state: "available",
+              max_attempts:
+                fragment(
+                  "CASE WHEN ? >= ? THEN ? + 1 ELSE ? END",
+                  j.attempt,
+                  j.max_attempts,
+                  j.attempt,
+                  j.max_attempts
+                ),
+              scheduled_at: ^DateTime.utc_now(),
+              completed_at: nil,
+              cancelled_at: nil,
+              discarded_at: nil
+            ]
+          )
+          |> repo_update_all([])
+
+        count
+      end
+    end
+
+    def cancel_job(job_id, name \\ Oban)
+
+    def cancel_job(job_id, name) when is_integer(job_id) do
       _ = repo()
 
       try do
-        {count, _} =
-          Oban.Job
-          |> where([j], j.id == ^job_id)
-          |> where([j], j.state != "completed")
-          |> repo_delete_all()
+        query = where(Oban.Job, [j], j.id == ^job_id)
 
-        if count > 0 do
-          {:ok, %{message: "Job #{job_id} cancelled", job_id: job_id}}
-        else
-          {:error, "Job #{job_id} not found or already completed"}
+        case cancel_all(query, name) do
+          0 -> {:error, not_cancelled(query, job_id, name)}
+          _ -> {:ok, %{message: "Job #{job_id} cancelled", job_id: job_id}}
         end
       rescue
         e ->
@@ -195,7 +243,31 @@ if Code.ensure_loaded?(Oban) do
       end
     end
 
-    def cancel_job(_), do: {:error, "job_id must be an integer"}
+    def cancel_job(_, _name), do: {:error, "job_id must be an integer"}
+
+    defp cancel_all(query, name) do
+      if running?(name) do
+        {:ok, count} = Oban.cancel_all_jobs(name, query)
+        count
+      else
+        # Only Oban can stop a job that is executing
+        {count, _} =
+          query
+          |> where([j], j.state not in ["executing", "completed", "cancelled", "discarded"])
+          |> repo_update_all(set: [state: "cancelled", cancelled_at: DateTime.utc_now()])
+
+        count
+      end
+    end
+
+    defp not_cancelled(query, job_id, name) do
+      if repo_one(select(query, [j], j.state)) == "executing" do
+        "Job #{job_id} is executing and cannot be stopped, because the Oban instance " <>
+          "#{inspect(name)} is not running here"
+      else
+        "Job #{job_id} not found or already completed, cancelled or discarded"
+      end
+    end
 
     def repo do
       Application.get_env(:ectomancer, :repo) ||
@@ -213,7 +285,6 @@ if Code.ensure_loaded?(Oban) do
     defp repo_all(query), do: repo().all(query)
     defp repo_one(query), do: repo().one(query)
     defp repo_update_all(query, opts), do: repo().update_all(query, opts)
-    defp repo_delete_all(query), do: repo().delete_all(query)
   end
 else
   defmodule Ectomancer.ObanBridge.Queries do
