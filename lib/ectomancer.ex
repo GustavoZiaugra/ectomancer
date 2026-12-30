@@ -70,7 +70,7 @@ defmodule Ectomancer do
   - `expose_oban_jobs/0` - Auto-generate Oban job management tools (requires Oban)
   - `resource/2` - Define custom MCP resources with URI templates, MIME types, and handlers
   - `prompt/2` - Define MCP prompt templates with typed arguments and message callbacks
-  - `authorize/1` - Add authorization to tools (use inside tool block)
+  - `authorize/1` - Add authorization to tools and resources (use inside their block)
 
   ## Authorization
 
@@ -83,6 +83,13 @@ defmodule Ectomancer do
 
   ### Policy Module
       authorize with: MyApp.Policies.UserPolicy
+
+  ### Whole Server
+      use Ectomancer, authorize: MyApp.Policies.GlobalPolicy
+
+  This applies to schemas, custom tools, routes and Oban tools. It does not apply to
+  custom resources and prompts: give each resource its own `authorize`. Prompts have
+  no authorization.
 
   ### Public Access
       authorize :none
@@ -243,9 +250,12 @@ defmodule Ectomancer do
 
   @doc false
   defmacro __using__(opts) do
-    global_auth = Keyword.get(opts, :authorize)
-    caller_module = __CALLER__.module
-    Ectomancer.store_global_auth(caller_module, global_auth)
+    global_auth =
+      opts |> Keyword.get(:authorize) |> Ectomancer.Authorization.expand_aliases(__CALLER__)
+
+    # Raises for options it does not understand, also when no tool uses them
+    Ectomancer.Authorization.parse_server_config(global_auth)
+    Ectomancer.store_global_auth(__CALLER__.module, global_auth)
 
     quote do
       use Anubis.Server,

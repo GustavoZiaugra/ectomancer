@@ -255,7 +255,13 @@ defmodule Ectomancer.Prompt do
           {:messages, _, [messages_block]} ->
             {desc, arguments, messages_block}
 
-          _ ->
+          other ->
+            Ectomancer.Authorization.reject_authorize!(
+              other,
+              "Prompts do not support authorization: #{Macro.to_string(other)}. " <>
+                "Every client that can connect can read them"
+            )
+
             {desc, arguments, messages}
         end
       end

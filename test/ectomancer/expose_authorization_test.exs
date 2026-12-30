@@ -58,7 +58,7 @@ defmodule Ectomancer.ExposeAuthorizationTest do
 
       expose(TestUser,
         actions: [:list, :get],
-        authorize: [with: __MODULE__.PolicyModule]
+        authorize: [with: PolicyModule]
       )
     end
 
@@ -75,14 +75,9 @@ defmodule Ectomancer.ExposeAuthorizationTest do
     test "denies access with policy" do
       frame = %{assigns: %{ectomancer_actor: %{role: :user}}}
 
-      result = ListTestUsers.execute(%{}, frame)
-
-      # Should get an error - either auth denied or other error
-      assert {:error, _error, _} = result
-
-      # The important thing is that access is denied (auth error or execution error)
-      # For this test, we just verify we don't get :ok or :reply
-      refute match?({:reply, _, _}, result)
+      assert {:error, error, _} = ListTestUsers.execute(%{}, frame)
+      assert error.code == -32_001
+      assert error.message =~ "Not authorized"
     end
   end
 

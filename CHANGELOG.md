@@ -7,6 +7,57 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+
+Upgrading is recommended for everyone who uses authorization, WebSocket, or rate
+limits. Several documented options were ignored or not enforced. They are now, so
+some calls that used to succeed will be refused. Please check the list below against
+your server.
+
+- **Policy modules are enforced.** `authorize with: MyPolicy` in tools and resources
+  and `authorize: [with: MyPolicy]` in `expose` had no effect. The other documented
+  forms, such as `authorize: MyPolicy` in `expose`, `expose_routes`,
+  `expose_oban_jobs`, `use Ectomancer` and per-action rules, did not compile. All of
+  them work now.
+- **Authorization options that Ectomancer does not understand raise at compile time**
+  instead of being ignored. Examples are unknown keys or actions in a list of rules,
+  an empty list, atoms that are not modules, `authorize` inside a condition, and
+  `authorize` in a prompt, which prompts do not support.
+- **Authorization functions and policies receive the real action.** Generated tools
+  passed `:execute` for almost everything, so rules such as
+  `action in [:list, :get]` or `action != :destroy` did not work. `expose` now passes
+  the exposed action, `expose_routes` an action for the HTTP method, `expose_oban_jobs`
+  the name of the rule, and custom tools the action their name starts with
+  (`delete_report` is `:destroy`). **Review rules that compare with `:execute`.**
+- **The policy of `use Ectomancer, authorize: ...` applies to custom tools**, as
+  documented. Custom tools without `authorize` were public. Use `authorize :none` in a
+  tool that should stay public. A custom tool with its own `authorize` must pass both.
+- **Schema rules are enforced when the server-level policy returns a scope.** The
+  scope used to end the check. When both levels return a scope, both are applied.
+- **Per-action rules of the server-level policy also apply to routes and Oban tools.**
+  Only the rule for all actions did.
+- **`Ectomancer.Plug.WebSocket` refuses the connection when `actor_from` returns
+  `{:error, reason}`**, with HTTP 403. It used to accept it, with the error as the actor.
+- **Rate limits are enforced.** Counters were lost after each call, and
+  `config :ectomancer, :rate_limits` and `use Ectomancer, rate_limit: ...` were not
+  read. All documented options work now, including limits per tool, and concurrent
+  calls no longer crash. **Limits that you already have in your config will start to
+  apply.** An invalid limit raises when the application starts.
+- **Exceptions in a custom resource are no longer sent to the client.** The client gets
+  `Resource read failed`, and the exception is logged.
+
+### Changed
+
+- `expose_routes` with `authorize: nil` uses the server-level policy, like `expose`.
+- `per_actor` rate limits tell actors with an `:id` apart by their struct and `:id`
+  instead of by all their fields.
+- Denials by policy modules emit `[:ectomancer, :authorization, :denied]`. Only denials
+  by functions did.
+- A resource whose policy returns a scope answers `-32001`, because a resource cannot
+  apply it. It used to crash.
+- `Ectomancer.RateLimiter.init/0` no longer creates the table itself. The `:ectomancer`
+  application does when it starts.
+
 ### Fixed
 
 - `Ectomancer.Plug.WebSocket` answers messages it cannot accept with JSON-RPC

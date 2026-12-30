@@ -230,8 +230,13 @@ defmodule Ectomancer.RouteIntrospection do
 
       expose_routes MyAppWeb.Router, authorize: fn actor, _action -> actor.role == :admin end
 
+      expose_routes MyAppWeb.Router, authorize: MyApp.Policies.RoutePolicy
+
       # Explicit public opt-in (mutating routes allowed)
       expose_routes MyAppWeb.Router, authorize: :none
+
+  Functions and policy modules receive `:get` for GET, `:create` for POST, `:update`
+  for PUT and PATCH, `:destroy` for DELETE, and `:execute` for catch-all routes.
 
   ## Options
 
@@ -246,6 +251,7 @@ defmodule Ectomancer.RouteIntrospection do
 
     validate_router!(router)
 
+    opts = Ectomancer.Authorization.expand_option(opts, __CALLER__)
     routes = get_routes(router)
     filtered_routes = filter_routes(routes, opts)
 
@@ -253,24 +259,24 @@ defmodule Ectomancer.RouteIntrospection do
 
     global_auth_raw = Ectomancer.fetch_global_auth(__CALLER__.module)
 
-    auth_handler =
-      if Keyword.has_key?(opts, :authorize) do
-        Ectomancer.Authorization.parse_handler_for_global(opts[:authorize])
-      else
-        Ectomancer.Authorization.parse_handler_for_global(global_auth_raw)
-      end
+    # The option replaces the server-level policy
+    auth_config =
+      if is_nil(opts[:authorize]),
+        do: Ectomancer.Authorization.parse_server_config(global_auth_raw),
+        else: Ectomancer.Authorization.parse_authorization_config(opts[:authorize], [])
 
     validate_mutating_authorized!(
       filtered_routes,
       opts[:authorize],
       global_auth_raw,
-      auth_handler
+      auth_config
     )
 
     tool_definitions =
       Enum.map(filtered_routes, fn route ->
         tool_name = build_tool_name(route, namespace)
         check_collision!(__CALLER__.module, tool_name)
+        auth_handler = Ectomancer.Authorization.handler_for(auth_config, route_action(route))
         generate_route_tool(route, tool_name, namespace, auth_handler)
       end)
 
@@ -279,17 +285,31 @@ defmodule Ectomancer.RouteIntrospection do
     end
   end
 
+  # The action that authorization functions and policies receive
+  defp route_action({method, _path, _controller, _action}) do
+    case method do
+      "GET" -> :get
+      "POST" -> :create
+      "PUT" -> :update
+      "PATCH" -> :update
+      "DELETE" -> :destroy
+      _ -> :execute
+    end
+  end
+
   # Fail closed: routes that mutate (POST/PUT/PATCH/DELETE and catch-all "*")
   # require effective authorization unless the caller explicitly opts in to
   # public access with `authorize: :none`/`:public`.
-  defp validate_mutating_authorized!(routes, authorize_raw, global_auth_raw, auth_handler) do
+  defp validate_mutating_authorized!(routes, authorize_raw, global_auth_raw, auth_config) do
     unprotected =
       routes
-      |> Enum.filter(fn {method, _path, _controller, _action} ->
+      |> Enum.filter(fn {method, _path, _controller, _action} = route ->
+        action = route_action(route)
+
         method in @mutating_http_methods and
-          auth_handler in [nil, :none, :public] and
-          not Ectomancer.Authorization.explicitly_public_opt_out?(authorize_raw, method) and
-          not Ectomancer.Authorization.explicitly_public_opt_out?(global_auth_raw, method)
+          is_nil(Ectomancer.Authorization.handler_for(auth_config, action)) and
+          not Ectomancer.Authorization.explicitly_public_opt_out?(authorize_raw, action) and
+          not Ectomancer.Authorization.explicitly_public_opt_out?(global_auth_raw, action)
       end)
       |> Enum.map(fn {method, path, _controller, _action} -> "HTTP #{method} #{path}" end)
 
@@ -366,6 +386,7 @@ defmodule Ectomancer.RouteIntrospection do
         description(unquote(description))
         unquote(param_declarations)
         unquote(generate_authorize_call(auth_handler))
+        __generated_tool__(unquote(route_action(route)))
         handle(unquote(handler))
       end
     end

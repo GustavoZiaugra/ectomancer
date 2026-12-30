@@ -1,6 +1,10 @@
 # credo:disable-for-this-file Credo.Check.Design.AliasUsage
 defmodule Ectomancer.CustomResourceTest do
   use ExUnit.Case
+
+  import ExUnit.CaptureLog
+
+  alias Ectomancer.HTTPClient
   doctest Ectomancer.Resource
 
   # --- Helper Schemas ---
@@ -283,13 +287,34 @@ defmodule Ectomancer.CustomResourceTest do
       assert error.message == "Resource read failed"
     end
 
-    test "resource read handles exceptions gracefully" do
+    test "resource read hides the details of a crash and logs them" do
       frame = %Anubis.Server.Frame{assigns: %{}}
 
-      {:error, error, _frame} = ResourceMCP.Resource.Crasher.read(%{}, frame)
+      log =
+        capture_log(fn ->
+          {:error, error, _frame} = ResourceMCP.Resource.Crasher.read(%{}, frame)
 
-      assert error.code == -32_603
-      assert error.message =~ "Intentional crash for testing"
+          assert error.code == -32_603
+          assert error.message == "Resource read failed"
+          assert error.data == %{}
+        end)
+
+      assert log =~ "Intentional crash for testing"
+      assert log =~ "custom_resource_test.exs"
+    end
+
+    test "a crash over HTTP does not reach the client" do
+      start_supervised!({ResourceMCP, transport: {:streamable_http, start: true}})
+
+      capture_log(fn ->
+        client = HTTPClient.connect(ResourceMCP)
+        response = HTTPClient.read_resource(client, "errors://crash")
+
+        assert response["error"]["code"] == -32_603
+        refute inspect(response) =~ "Intentional crash"
+        refute inspect(response) =~ "stacktrace"
+        refute inspect(response) =~ ".exs"
+      end)
     end
   end
 
