@@ -35,6 +35,12 @@ defmodule Ectomancer.ServerAuthorizationTest do
     end
 
     expose(Note, actions: [:list], authorize: :none)
+
+    expose(Note,
+      as: :mixed_note,
+      actions: [:list, :destroy],
+      authorize: [all: :none, destroy: fn actor, _action -> actor.active end]
+    )
   end
 
   defmodule RulesServer do
@@ -122,6 +128,16 @@ defmodule Ectomancer.ServerAuthorizationTest do
     test "can opt out with authorize :none, like schemas" do
       assert {:reply, _, _} = AdminServer.Tool.Opens.execute(%{}, frame(:user))
       assert {:reply, _, _} = AdminServer.Tool.ListNotes.execute(%{}, frame(:user))
+    end
+
+    test "a schema that opts out keeps its rules for single actions" do
+      destroy = &AdminServer.Tool.DestroyMixedNote.execute(%{"id" => 1}, frame(&1, active: &2))
+
+      assert {:reply, _, _} = AdminServer.Tool.ListMixedNotes.execute(%{}, frame(:user))
+      assert_denied(destroy.(:user, true))
+      assert_denied(destroy.(:admin, false))
+      assert count(Note) == 3
+      assert {:reply, _, _} = destroy.(:admin, true)
     end
 
     test "must pass both policies when they have their own" do

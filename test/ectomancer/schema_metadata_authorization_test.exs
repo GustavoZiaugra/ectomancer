@@ -5,6 +5,7 @@ defmodule Ectomancer.SchemaMetadataAuthorizationTest do
   """
   use ExUnit.Case
 
+  import ExUnit.CaptureIO
   import ExUnit.CaptureLog
 
   alias Anubis.Server.Frame
@@ -52,6 +53,12 @@ defmodule Ectomancer.SchemaMetadataAuthorizationTest do
     expose(Invoice, as: :readable, actions: [:create, :list], authorize: [with: Policy])
 
     expose(Invoice,
+      as: :read_rule,
+      actions: [],
+      authorize: fn _actor, action -> action == :read end
+    )
+
+    expose(Invoice,
       as: :last_action,
       actions: [:list, :get, :create],
       authorize: [
@@ -85,7 +92,72 @@ defmodule Ectomancer.SchemaMetadataAuthorizationTest do
     expose(Invoice)
   end
 
+  # The names of these functions are also used by resource modules
+  defmodule Helpers do
+    @moduledoc false
+    def read(actor, _action), do: actor.role == :admin
+    def field(actor, name), do: Map.get(actor, name)
+    def schema(actor), do: actor
+    def uri, do: :admin
+    def read_metadata(actor), do: actor
+  end
+
+  defmodule ImportingServer do
+    use Ectomancer, name: "importing", version: "1.0.0"
+    import Helpers
+
+    expose(Invoice, as: :captured, authorize: &read/2)
+
+    expose(Invoice,
+      as: :called,
+      authorize: fn actor, _action ->
+        field(schema(read_metadata(actor)), :role) == uri()
+      end
+    )
+  end
+
+  defmodule LoggingServer do
+    use Ectomancer, name: "logging", version: "1.0.0"
+
+    # Tools can log without requiring Logger
+    expose(Invoice,
+      authorize: fn actor, action ->
+        Logger.info("policy for #{action}")
+        actor.role == :admin
+      end
+    )
+  end
+
   @moduletag capture_log: true
+
+  # Both define `Resource.Invoice` twice, and the last one wins. The compiler warns, so
+  # this happens while the tests run: CI does not accept warnings in test files.
+  setup_all do
+    clashing =
+      quote do
+        defmodule unquote(__MODULE__.ClashingServer) do
+          use Ectomancer, name: "clashing", version: "1.0.0"
+
+          expose(Invoice, as: :other)
+          expose(Invoice, authorize: Policy)
+
+          resource :invoice do
+            uri("docs://invoice")
+            read(fn _params, _actor -> {:ok, "custom"} end)
+          end
+        end
+
+        defmodule unquote(__MODULE__.TwiceServer) do
+          use Ectomancer, name: "twice", version: "1.0.0"
+
+          expose(Invoice)
+          expose(Invoice, actions: [:create], authorize: Policy)
+        end
+      end
+
+    {_result, warnings} = with_io(:stderr, fn -> Code.eval_quoted(clashing) end)
+    %{clash_warnings: warnings}
+  end
 
   defp read(server, resource, actor) do
     module = Module.concat([server, "Resource", resource])
@@ -152,6 +224,8 @@ defmodule Ectomancer.SchemaMetadataAuthorizationTest do
         assert readable?(GlobalServer, resource, @admin)
         refute readable?(GlobalServer, resource, @user)
       end
+
+      assert readable?(SchemaServer, "ReadRule", nil)
     end
 
     test "can have a rule for one action" do
@@ -182,6 +256,35 @@ defmodule Ectomancer.SchemaMetadataAuthorizationTest do
     end
   end
 
+  describe "the code of a policy" do
+    test "can call imported functions of any name" do
+      for resource <- ["Captured", "Called"] do
+        assert readable?(ImportingServer, resource, @admin)
+        refute readable?(ImportingServer, resource, @user)
+      end
+    end
+
+    test "can log, as in a tool" do
+      assert readable?(LoggingServer, "Invoice", @admin)
+      refute readable?(LoggingServer, "Invoice", @user)
+      assert listed(LoggingServer, @admin) == ["invoice"]
+    end
+  end
+
+  describe "a name that is used twice" do
+    test "by a custom resource does not break the list" do
+      assert listed(__MODULE__.ClashingServer, @admin) == ["other", "invoice"]
+      assert listed(__MODULE__.ClashingServer, nil) == ["other"]
+    end
+
+    test "by another expose is reported, and the last one decides", %{clash_warnings: warnings} do
+      assert warnings =~ "ectomancer://schemas/invoice is defined twice"
+      assert listed(__MODULE__.TwiceServer, @admin) == ["invoice"]
+      assert listed(__MODULE__.TwiceServer, nil) == []
+      refute readable?(__MODULE__.TwiceServer, "Invoice", nil)
+    end
+  end
+
   test "ectomancer://schemas lists the schemas that the actor can read" do
     assert listed(GlobalServer, @admin) == [
              "invoice",
@@ -196,7 +299,7 @@ defmodule Ectomancer.SchemaMetadataAuthorizationTest do
     assert listed(GlobalServer, @user) == ["open", "open_list"]
     assert listed(GlobalServer, nil) == ["open", "open_list"]
     assert listed(ScopedServer, nil) == []
-    assert listed(SchemaServer, %{role: :reader}) == ["invoice", "readable"]
+    assert listed(SchemaServer, %{role: :reader}) == ["invoice", "readable", "read_rule"]
   end
 
   test "a refused read is one telemetry event, and a list is none" do
