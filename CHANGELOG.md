@@ -80,12 +80,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `actions: [:restore]` together with `soft_delete: true` generates one `restore` tool. It
   was listed twice.
 
+- A `list` filter on an embed names the filter in its error. `null`, which finds the records
+  without the embed, still works.
+
 #### Resources, prompts and transports
 
 - **Resources can be read.** `resources/read` failed with `Tool execution crashed` for
   every custom resource and for the generated `ectomancer://schemas/{name}` resources.
 - The `ectomancer://schemas` resource, which lists the exposed schemas, is registered. It
   was generated but never appeared in `resources/list`.
+- A custom `resource :schemas` is no longer replaced by that list.
 - The metadata of a schema only calls a field required when it is a primary key that the
   client has to choose. It said so about fields that cannot be written.
 - **Prompt arguments accept the strings that MCP clients send.** `"30"` is cast for an
@@ -126,6 +130,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **The installers find all schemas**: also those that use a shared `MyApp.Schema`, that
   share a file, or that are nested. The table name is the real one, and embedded schemas
   are no longer offered.
+- The MCP server is named after your application instead of `my-app-mcp`, and the summary
+  counts the tools that are really generated.
 - **`mix ectomancer.install --dry-run` does not write files.** All changes of the Igniter
   installer are now shown before they are applied.
 - **`mix ectomancer.setup` cannot break `mix.exs`.** It dropped the end of the list of

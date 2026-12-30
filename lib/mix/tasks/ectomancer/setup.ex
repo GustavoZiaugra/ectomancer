@@ -172,7 +172,8 @@ defmodule Mix.Tasks.Ectomancer.Setup do
       output_path: mcp_path,
       include_oban: include_oban,
       namespace: namespace,
-      module_name: module_name
+      module_name: module_name,
+      mcp_name: mcp_server_name(app_name)
     ]
 
     with :error <- TemplateRenderer.generate_mcp_module(opts),
@@ -393,9 +394,8 @@ defmodule Mix.Tasks.Ectomancer.Setup do
 
   @doc false
   def count_tools(schemas) do
-    Enum.reduce(schemas, 0, fn schema, acc ->
-      if Enum.any?(schema.writable_fields), do: acc + 5, else: acc + 2
-    end)
+    # The generated module exposes `list` and `get`
+    length(schemas) * 2
   end
 
   @doc false
@@ -403,6 +403,9 @@ defmodule Mix.Tasks.Ectomancer.Setup do
 
   @doc false
   def mcp_module_name(app_name), do: Project.mcp_module(app_name)
+
+  @doc false
+  def mcp_server_name(app_name), do: String.replace(app_name, "_", "-") <> "-mcp"
 
   @doc false
   def detect_app_name, do: Project.app_name()

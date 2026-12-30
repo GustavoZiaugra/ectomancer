@@ -137,18 +137,18 @@ defmodule Ectomancer.ResourceTest do
   end
 
   describe "top-level schemas resource" do
-    test "generates Resource.Schemas module" do
-      assert {:module, _} = Code.ensure_loaded(ResourceMCP.Resource.Schemas)
+    test "generates Resource.EctomancerSchemas module" do
+      assert {:module, _} = Code.ensure_loaded(ResourceMCP.Resource.EctomancerSchemas)
     end
 
     test "has correct URI" do
-      assert ResourceMCP.Resource.Schemas.uri() == "ectomancer://schemas"
+      assert ResourceMCP.Resource.EctomancerSchemas.uri() == "ectomancer://schemas"
     end
 
     test "lists all registered schemas" do
       frame = %Anubis.Server.Frame{assigns: %{}}
 
-      {:reply, response, _frame} = ResourceMCP.Resource.Schemas.read(%{}, frame)
+      {:reply, response, _frame} = ResourceMCP.Resource.EctomancerSchemas.read(%{}, frame)
 
       assert %{"text" => json} = response.contents
       result = Jason.decode!(json)
@@ -164,7 +164,7 @@ defmodule Ectomancer.ResourceTest do
     test "schemas listing includes URI and title" do
       frame = %Anubis.Server.Frame{assigns: %{}}
 
-      {:reply, response, _frame} = ResourceMCP.Resource.Schemas.read(%{}, frame)
+      {:reply, response, _frame} = ResourceMCP.Resource.EctomancerSchemas.read(%{}, frame)
       assert %{"text" => json} = response.contents
       result = Jason.decode!(json)
 
@@ -203,7 +203,7 @@ defmodule Ectomancer.ResourceTest do
     test "excluded schema does not appear in top-level schemas" do
       frame = %Anubis.Server.Frame{assigns: %{}}
 
-      {:reply, response, _frame} = NoResourceMCP.Resource.Schemas.read(%{}, frame)
+      {:reply, response, _frame} = NoResourceMCP.Resource.EctomancerSchemas.read(%{}, frame)
       assert %{"text" => json} = response.contents
       result = Jason.decode!(json)
 
@@ -228,7 +228,9 @@ defmodule Ectomancer.ResourceTest do
     test "top-level schemas include namespaced resources" do
       frame = %Anubis.Server.Frame{assigns: %{}}
 
-      {:reply, response, _frame} = NamespacedResourceMCP.Resource.Schemas.read(%{}, frame)
+      {:reply, response, _frame} =
+        NamespacedResourceMCP.Resource.EctomancerSchemas.read(%{}, frame)
+
       assert %{"text" => json} = response.contents
       result = Jason.decode!(json)
 

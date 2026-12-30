@@ -159,7 +159,7 @@ defmodule Ectomancer.Installer.TemplateRenderer do
       #     from(r in query, where: r.tenant_id == ^actor.tenant_id)
       #   end
       #
-      # See the Ectomancer README ("Security") for details.
+      # See the Ectomancer README ("Authorization") for details.
 
     #{expose_lines}#{oban_lines}
     end

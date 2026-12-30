@@ -1,6 +1,7 @@
 defmodule Mix.Tasks.Ectomancer.SetupTest do
   use ExUnit.Case, async: false
 
+  alias Ectomancer.Installer.TemplateRenderer
   alias Ectomancer.PhoenixProject
   alias Mix.Tasks.Ectomancer.Setup
 
@@ -89,22 +90,17 @@ end))
   end
 
   describe "count_tools/1" do
-    test "counts 5 tools per schema with writable fields" do
-      schema = %{writable_fields: [:email, :name]}
-      assert Setup.count_tools([schema]) == 5
-    end
+    test "counts the tools that the generated module has" do
+      schemas = for module <- [Demo.User, Demo.Post], do: %{module: module, writable_fields: [:a]}
+      content = TemplateRenderer.generate_mcp_module_content(schemas, "demo-mcp", "1.0.0")
 
-    test "counts 2 tools per schema without writable fields" do
-      schema = %{writable_fields: []}
-      assert Setup.count_tools([schema]) == 2
+      assert length(Regex.scan(~r/actions: \[:list, :get\]/, content)) == 2
+      assert Setup.count_tools(schemas) == 4
     end
+  end
 
-    test "sums across multiple schemas" do
-      writable = %{writable_fields: [:email]}
-      read_only = %{writable_fields: []}
-
-      assert Setup.count_tools([writable, read_only]) == 7
-    end
+  test "mcp_server_name/1 has the name of the application" do
+    assert Setup.mcp_server_name("my_shop") == "my-shop-mcp"
   end
 
   describe "mcp_module_name/1" do
