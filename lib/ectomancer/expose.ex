@@ -882,7 +882,7 @@ if Code.ensure_loaded?(Ecto) do
     def get_ecto_type_for_param(:string), do: :string
     def get_ecto_type_for_param(:integer), do: :integer
     def get_ecto_type_for_param(:float), do: :float
-    def get_ecto_type_for_param(:decimal), do: :float
+    def get_ecto_type_for_param(:decimal), do: :decimal
     def get_ecto_type_for_param(:boolean), do: :boolean
     def get_ecto_type_for_param(:date), do: :string
     def get_ecto_type_for_param(:time), do: :string

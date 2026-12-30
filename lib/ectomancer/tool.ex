@@ -11,6 +11,19 @@ if Code.ensure_loaded?(Ecto) do
     The DSL generates a tool module that integrates with Anubis MCP.
     Validation is handled internally rather than by Anubis's Peri validator
     to avoid JSON encoding issues with Peri's tuple-based schema format.
+
+    ## Parameter types
+
+    `:string`, `:integer`, `:float`, `:decimal`, `:boolean`, `:map`, `:list` (a list of
+    strings) and `{:array, inner_type}`.
+
+    `:float` and `:decimal` accept whole numbers. The handler gets a float for `:float`
+    and a string for `:decimal`, such as `"10.50"`, which `Decimal.new/1` accepts.
+    Clients can send a `:decimal` as a string too, so that no digits are lost.
+
+    The handler gets a map with string keys. An optional parameter that the client did
+    not send is not in the map, so read it with `params["limit"]` instead of matching on
+    it in the function head.
     """
 
     alias Ectomancer.Authorization
@@ -453,7 +466,8 @@ if Code.ensure_loaded?(Ecto) do
 
     defp type_to_peri(:string), do: :string
     defp type_to_peri(:integer), do: :integer
-    defp type_to_peri(:float), do: :float
+    defp type_to_peri(:float), do: {:custom, {Ectomancer.ParamType, :number}}
+    defp type_to_peri(:decimal), do: {:custom, {Ectomancer.ParamType, :decimal}}
     defp type_to_peri(:boolean), do: :boolean
     defp type_to_peri(:list), do: {:list, :string}
     defp type_to_peri(:map), do: :map
@@ -463,6 +477,7 @@ if Code.ensure_loaded?(Ecto) do
     defp type_to_json(:string), do: "string"
     defp type_to_json(:integer), do: "integer"
     defp type_to_json(:float), do: "number"
+    defp type_to_json(:decimal), do: "number"
     defp type_to_json(:boolean), do: "boolean"
     defp type_to_json(:list), do: "array"
     defp type_to_json(:map), do: "object"
