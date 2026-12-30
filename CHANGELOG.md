@@ -7,6 +7,45 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.0.5] - 2026-12-29
+
+### Security
+
+- Require `mint >= 1.12.2`, fixing CVE-2026-144982 (CRITICAL, hostname check
+  bypass), CVE-2026-140329 (HIGH), CVE-2026-134902, CVE-2026-142018,
+  CVE-2026-143856, CVE-2026-144881, and CVE-2026-155482.
+- Require `plug >= 1.20.5`, fixing CVE-2026-130409 and CVE-2026-135639 (HIGH).
+  The lockfile uses 1.21.0, which also fixes CVE-2026-155471 (LOW).
+- Require `phoenix` 1.7.26+ or 1.8.18+, fixing CVE-2026-121807 (HIGH).
+- Updated the lockfile for advisories in `db_connection` 2.10.3 (HIGH),
+  `decimal` 3.2.1, `hpax` 1.1.1, and `postgrex` 0.23.1.
+- `Ectomancer.Plug.WebSocket` no longer creates two atoms per connection. Atoms
+  are never freed, so enough connections could stop the VM.
+
+### Fixed
+
+- `Ectomancer.Plug.WebSocket` stops its MCP session when the socket closes.
+  Sessions used to stay up until their idle timeout (30 minutes by default).
+
+### Changed
+
+- `igniter` 0.9 is now supported alongside 0.8.4+.
+- Updated dependencies: `ecto` 3.15.0, `ecto_sqlite3` 0.27.0, `finch` 0.25.0,
+  and `oban` 2.24.3.
+
+### Testing
+
+- MCP conversations over the WebSocket transport and complete installer runs
+  against a sample Phoenix project are now covered.
+
+No public API changes.
+
+### Upgrade notes
+
+- Plug 1.21 lowers the default `Plug.Parsers` limit for JSON and multipart
+  bodies from 8MB to 1MB. If you upgrade to it and send large tool arguments,
+  set `:length` in your endpoint. Ectomancer itself accepts Plug 1.20.5+.
+
 ## [3.0.4] - 2026-11-23
 
 ### Security
@@ -840,7 +879,8 @@ expose MyApp.Blog.Post, readonly: true
 - Row limits to prevent memory exhaustion (100 records default)
 - Proper error messages without exposing internal details
 
-[Unreleased]: https://github.com/GustavoZiaugra/ectomancer/compare/v3.0.4...HEAD
+[Unreleased]: https://github.com/GustavoZiaugra/ectomancer/compare/v3.0.5...HEAD
+[3.0.5]: https://github.com/GustavoZiaugra/ectomancer/compare/v3.0.4...v3.0.5
 [3.0.4]: https://github.com/GustavoZiaugra/ectomancer/compare/v3.0.3...v3.0.4
 [3.0.3]: https://github.com/GustavoZiaugra/ectomancer/compare/v3.0.2...v3.0.3
 [3.0.2]: https://github.com/GustavoZiaugra/ectomancer/compare/v3.0.1...v3.0.2
