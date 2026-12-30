@@ -4,7 +4,10 @@ if Code.ensure_loaded?(Ecto) do
 
     import Ecto.Query
 
+    alias Ectomancer.FieldAccess
     alias Ectomancer.SchemaIntrospection
+
+    @default_limit 100
 
     @meta_keys ~w(order_by order_dir limit offset include_deleted)
 
@@ -29,25 +32,59 @@ if Code.ensure_loaded?(Ecto) do
       {Map.new(meta, fn {k, v} -> {to_string(k), v} end), Map.new(filters)}
     end
 
+    # A filter that cannot be applied is an error: ignoring it would return rows
+    # that the caller asked to leave out.
     @doc false
-    def build_filter_query(schema_module, params, fields) do
-      base_query = from(r in schema_module)
-
-      Enum.reduce(params, base_query, fn {field_str, value}, query ->
-        {field_name, operator} = parse_filter_key(to_string(field_str))
-
-        case find_field(fields, field_name) do
-          nil -> query
-          field -> apply_filter(query, field, operator, value)
+    def build_filter_query(schema_module, params, access) do
+      Enum.reduce_while(params, {:ok, from(r in schema_module)}, fn {key, value}, {:ok, query} ->
+        with {:ok, field, operator} <- resolve_filter(to_string(key), access),
+             :ok <- validate_filter_value(operator, value) do
+          {:cont, {:ok, apply_filter(query, field, operator, value)}}
+        else
+          {:error, reason} -> {:halt, {:error, reason}}
+          :error -> {:halt, {:error, {:invalid_filter, to_string(key)}}}
         end
       end)
     end
+
+    # A field can have a name that ends like an operator, such as `logged_in`, so
+    # exact names go first.
+    defp resolve_filter(key, access) do
+      {field, operator} =
+        case find_field(access.exposed, key) do
+          nil ->
+            {name, operator} = parse_filter_key(key)
+            {operator != :eq && find_field(access.filterable, name), operator}
+
+          field ->
+            {field, :eq}
+        end
+
+      cond do
+        !field -> :error
+        FieldAccess.allowed?(access, field) -> {:ok, field, operator}
+        true -> {:error, {:field_not_allowed, field}}
+      end
+    end
+
+    defp validate_filter_value(operator, _value) when operator in [:eq, :not], do: :ok
+    defp validate_filter_value(:in, value) when is_list(value), do: :ok
+
+    defp validate_filter_value(operator, value) when operator in [:contains, :icontains] do
+      if is_binary(value) or is_number(value), do: :ok, else: :error
+    end
+
+    defp validate_filter_value(operator, value)
+         when operator in [:gt, :gte, :lt, :lte] and not is_nil(value),
+         do: :ok
+
+    defp validate_filter_value(_operator, _value), do: :error
 
     @doc false
     def parse_filter_key(key) do
       case Enum.find(@filter_ops, fn {suffix, _op} -> String.ends_with?(key, suffix) end) do
         nil -> {key, :eq}
-        {suffix, op} -> {String.replace_trailing(key, suffix, ""), op}
+        {suffix, op} -> {String.replace_suffix(key, suffix, ""), op}
       end
     end
 
@@ -99,11 +136,9 @@ if Code.ensure_loaded?(Ecto) do
       where(query, [r], like(fragment("LOWER(?)", field(r, ^field)), ^pattern))
     end
 
-    defp apply_filter(query, field, :in, value) when is_list(value) do
+    defp apply_filter(query, field, :in, value) do
       where(query, [r], field(r, ^field) in ^value)
     end
-
-    defp apply_filter(query, _field, :in, _value), do: query
 
     @doc false
     def sanitize_like(value) do
@@ -144,21 +179,35 @@ if Code.ensure_loaded?(Ecto) do
     def parse_order_dir(_), do: :asc
 
     @doc false
-    def apply_pagination(query, meta, opts) do
-      limit_val = parse_int(Map.get(meta, "limit")) || Keyword.get(opts, :limit, 100)
-      offset_val = parse_int(Map.get(meta, "offset")) || Keyword.get(opts, :offset, 0)
-
-      limit_val = min(limit_val, max_limit())
-
+    def apply_pagination(query, {limit, offset}) do
       query
-      |> limit(^limit_val)
-      |> offset(^offset_val)
+      |> limit(^limit)
+      |> offset(^offset)
     end
 
     @doc false
-    def max_limit do
-      Application.get_env(:ectomancer, :max_limit, 100)
+    def pagination(meta, opts) do
+      limit = parse_int(Map.get(meta, "limit")) || Keyword.get(opts, :limit)
+      offset = parse_int(Map.get(meta, "offset")) || Keyword.get(opts, :offset)
+
+      {clamp_limit(limit), if(is_integer(offset), do: max(offset, 0), else: 0)}
     end
+
+    # A negative limit means "no limit" to SQLite.
+    @doc false
+    def clamp_limit(limit) when is_integer(limit), do: limit |> max(0) |> min(max_limit())
+    def clamp_limit(_limit), do: min(@default_limit, max_limit())
+
+    @doc false
+    def max_limit do
+      valid_limit(Application.get_env(:ectomancer, :max_limit))
+    end
+
+    # `nil` and atoms like `:infinity` are greater than any number, so comparing with
+    # them would not limit anything.
+    @doc false
+    def valid_limit(limit) when is_integer(limit) and limit >= 0, do: limit
+    def valid_limit(_limit), do: @default_limit
 
     @doc false
     def parse_int(nil), do: nil

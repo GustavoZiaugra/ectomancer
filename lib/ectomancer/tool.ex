@@ -84,7 +84,7 @@ if Code.ensure_loaded?(Ecto) do
       description = tool.description
       handler_ast = tool.handler
       peri_schema = build_peri_schema(tool.params)
-      json_schema = build_json_schema(tool.params)
+      json_schema = build_json_schema(tool.params, tool.reject_unknown_params)
 
       quote do
         tool_module_name =
@@ -146,7 +146,10 @@ if Code.ensure_loaded?(Ecto) do
           # Anubis >= 2.1 builds the input validator from `mcp_schema/1` when
           # exported. Without it the tool's validate_input is nil and every
           # `tools/call` argument is dropped before the handler runs.
-          def mcp_schema(params), do: Peri.validate(__mcp_raw_schema__(), params)
+          def mcp_schema(params) do
+            Ectomancer.Tool.validate_params(__mcp_raw_schema__(), input_schema(), params)
+          end
+
           # JSON Schema for external clients (string keys, JSON encodable)
           def input_schema, do: unquote(json_schema_for_clients)
 
@@ -330,7 +333,7 @@ if Code.ensure_loaded?(Ecto) do
       end
     end
 
-    @block_items [:description, :param, :handle, :__generated_tool__]
+    @block_items [:description, :param, :handle, :reject_unknown_params, :__generated_tool__]
 
     defp parse_tool_block(block, env) do
       items = Authorization.block_items(block, @block_items, env)
@@ -342,6 +345,7 @@ if Code.ensure_loaded?(Ecto) do
         parent_auth: nil,
         public: false,
         generated_action: nil,
+        reject_unknown_params: false,
         handler: quote(do: fn _, _ -> {:ok, nil} end)
       }
 
@@ -369,6 +373,11 @@ if Code.ensure_loaded?(Ecto) do
         {:__generated_tool__, _, [action]} ->
           %{tool | generated_action: action}
 
+        # Set by `Ectomancer.Expose.Params` for tools where dropping an unknown
+        # argument would change what the call means.
+        {:reject_unknown_params, _, _} ->
+          %{tool | reject_unknown_params: true}
+
         other ->
           Authorization.reject_authorize!(
             other,
@@ -394,7 +403,27 @@ if Code.ensure_loaded?(Ecto) do
       |> Enum.into(%{})
     end
 
-    defp build_json_schema(params) do
+    @doc false
+    def validate_params(peri_schema, %{"additionalProperties" => false} = json_schema, params)
+        when is_map(params) do
+      unknown = Enum.reject(Map.keys(params), &(to_string(&1) in known_params(json_schema)))
+
+      if unknown == [] do
+        Peri.validate(peri_schema, params)
+      else
+        {:error, Enum.map(unknown, &unknown_param_error/1)}
+      end
+    end
+
+    def validate_params(peri_schema, _json_schema, params), do: Peri.validate(peri_schema, params)
+
+    defp known_params(json_schema), do: Map.keys(json_schema["properties"])
+
+    defp unknown_param_error(name) do
+      %Peri.Error{path: [name], key: name, message: "is not an argument of this tool"}
+    end
+
+    defp build_json_schema(params, reject_unknown?) do
       properties =
         Enum.map(params, fn {name, type, _} ->
           {to_string(name), json_property_for_type(type)}
@@ -406,7 +435,8 @@ if Code.ensure_loaded?(Ecto) do
         |> Enum.map(fn {name, _, _} -> to_string(name) end)
 
       schema = %{"type" => "object", "properties" => properties}
-      if required != [], do: Map.put(schema, "required", required), else: schema
+      schema = if required != [], do: Map.put(schema, "required", required), else: schema
+      if reject_unknown?, do: Map.put(schema, "additionalProperties", false), else: schema
     end
 
     defp json_property_for_type(type) when is_atom(type), do: %{"type" => type_to_json(type)}
@@ -543,6 +573,14 @@ if Code.ensure_loaded?(Ecto) do
       {-32_603, "Tool execution failed", %{}}
     end
 
+    def format_error({:invalid_filter, filter}) do
+      {-32_602, "Invalid params: Unknown or unsupported filter: #{filter}", %{filter: filter}}
+    end
+
+    def format_error({:field_not_allowed, field}) do
+      {-32_602, "Invalid params: Field is not available: #{field}", %{field: field}}
+    end
+
     def format_error(:not_soft_deletable) do
       {-32_602, "Invalid params: Schema does not support soft-delete", %{}}
     end
@@ -552,7 +590,10 @@ if Code.ensure_loaded?(Ecto) do
     end
 
     def format_error(%Ecto.Changeset{} = changeset) do
-      errors = map_changeset_errors(changeset)
+      format_error({:validation_errors, map_changeset_errors(changeset)})
+    end
+
+    def format_error({:validation_errors, errors}) do
       validation_type = infer_validation_type(errors)
 
       field_errors =

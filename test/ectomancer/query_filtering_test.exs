@@ -189,11 +189,6 @@ defmodule Ectomancer.QueryFilteringTest do
                Repo.list(FilterUser, %{"age_in" => [25, 30, 35]})
     end
 
-    test "ignores in filter with non-list value" do
-      assert {:error, :repo_not_configured} =
-               Repo.list(FilterUser, %{"age_in" => "not_a_list"})
-    end
-
     test "accepts order_by and order_dir" do
       assert {:error, :repo_not_configured} =
                Repo.list(FilterUser, %{"order_by" => "age", "order_dir" => "desc"})
@@ -220,14 +215,8 @@ defmodule Ectomancer.QueryFilteringTest do
                Repo.list(FilterUser, %{"email" => "test@test.com"})
     end
 
-    test "ignores unknown fields" do
-      assert {:error, :repo_not_configured} =
-               Repo.list(FilterUser, %{"nonexistent_field" => "value"})
-    end
-
-    test "ignores unknown suffixed fields" do
-      assert {:error, :repo_not_configured} =
-               Repo.list(FilterUser, %{"nonexistent_gt" => 5})
+    test "removes the operator once" do
+      assert Repo.parse_filter_key("opted_in_in") == {"opted_in", :in}
     end
   end
 

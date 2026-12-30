@@ -72,6 +72,21 @@ if Code.ensure_loaded?(Ecto) do
         # Exclude sensitive fields
         expose User, except: [:password_hash, :secret_token]
 
+    Hidden fields are left out of the parameters and results of every tool,
+    including the echoed input and the errors of batch tools. They cannot be
+    written, filtered on, or used for ordering. `:only`, `:except` and
+    `:field_authorize` can be combined, and a field is shown only when all of them
+    allow it.
+
+    Associations from `:preload`, `:preloadable` and `:associations` are shown when
+    they are loaded, unless `:except` names them. Inside other records:
+
+      * a name in `:except` is hidden in embeds and associated records too
+      * with `:only`, an associated record shows just the fields whose names are in
+        the list, so add the ones you need: `only: [:id, :name, :title], preload: [:posts]`
+      * an embed is part of its row, so with `:only` it is shown whole when it is in
+        the list
+
     ## Advanced Filtering Control
 
     By default, all exposed fields get advanced filter operators (`_gt`, `_contains`, etc.).
@@ -173,6 +188,7 @@ if Code.ensure_loaded?(Ecto) do
     alias Ectomancer.Authorization
     alias Ectomancer.Expose.Handlers
     alias Ectomancer.Expose.Params
+    alias Ectomancer.FieldAccess
     alias Ectomancer.SchemaIntrospection
 
     @action_configs %{
@@ -207,10 +223,12 @@ if Code.ensure_loaded?(Ecto) do
           `:restore`, and the batch variants)
         * `:namespace` - Prefix tools with namespace
         * `:as` - Alternative resource name
-        * `:soft_delete` - Enable soft-delete awareness (auto-detects `:deleted_at`/`:archived_at` fields)
+        * `:soft_delete` - Enable soft-delete awareness. The schema needs a datetime field
+          named `:deleted_at` or `:archived_at`; compilation fails without one, because
+          `:destroy` would delete rows for good
         * `:field_authorize` - Dynamic field-level authorization callback `fn actor, field -> boolean :: boolean()`.
-          Denied fields are stripped from results, and `:list` ordering (`order_by`) is
-          restricted to fields the actor is allowed to see
+          Denied fields are stripped from results, cannot be written or filtered on, and
+          are ignored in `order_by`. See `Ectomancer.FieldAuth`
         * `:associations` - Enable nested creation of associated records on `:create`.
           `true` for all associations, or a list of specific association atoms.
 
@@ -273,6 +291,9 @@ if Code.ensure_loaded?(Ecto) do
     end
 
     defp build_expose_config(schema, opts, global_auth_raw) do
+      Enum.each([:only, :except], &validate_field_list!(schema, &1, opts[&1]))
+      validate_field_authorize!(schema, opts[:field_authorize])
+
       introspection = SchemaIntrospection.analyze(schema)
 
       auth_config =
@@ -310,15 +331,26 @@ if Code.ensure_loaded?(Ecto) do
 
       exposed_fields = filter_fields(introspection, opts)
       filterable_fields = filter_filterable_fields(exposed_fields, opts)
+      writable_fields = filter_writable_fields(introspection, opts)
       associations = resolve_associations(schema, opts)
 
       %{
         schema: schema,
         actions: actions,
         exposed_fields: exposed_fields,
-        result_fields: resolve_result_fields(introspection, opts),
         filterable_fields: filterable_fields,
-        writable_fields: filter_writable_fields(introspection, opts),
+        writable_fields: writable_fields,
+        field_access: %FieldAccess{
+          schema: schema,
+          fields: resolve_result_fields(introspection, opts),
+          only: opts[:only],
+          except: opts[:except] || [],
+          associations: visible_associations(introspection, associations, opts),
+          exposed: exposed_fields,
+          filterable: filterable_fields,
+          writable: writable_fields,
+          creatable: creatable_fields(schema, exposed_fields, writable_fields, associations)
+        },
         resource_name: determine_resource_name(schema, opts[:as]),
         namespace: opts[:namespace],
         introspection: introspection,
@@ -370,13 +402,54 @@ if Code.ensure_loaded?(Ecto) do
     end
 
     defp resolve_soft_delete(schema, opts) do
+      detected = SchemaIntrospection.soft_delete_field(schema)
+
       case Keyword.get(opts, :soft_delete) do
-        nil -> false
-        false -> false
-        true -> SchemaIntrospection.soft_delete_field(schema)
-        field when is_atom(field) -> field
+        off when off in [nil, false] -> false
+        on when on == true or on == detected -> detected || raise_no_soft_delete!(schema, true)
+        other -> raise_no_soft_delete!(schema, other)
       end
     end
+
+    # Rows are only kept when the schema has a field that `Ectomancer.Repo` detects.
+    # With anything else, `destroy` would delete them for good.
+    defp raise_no_soft_delete!(schema, value) do
+      raise ArgumentError,
+            "`soft_delete: #{inspect(value)}` cannot be used with #{inspect(schema)}: " <>
+              "soft delete needs a datetime field named `:deleted_at` or `:archived_at` " <>
+              "(`:deleted_at` is used when a schema has both)"
+    end
+
+    defp validate_field_list!(_schema, _option, nil), do: :ok
+
+    defp validate_field_list!(schema, option, fields) do
+      unless is_list(fields) and Enum.all?(fields, &is_atom/1) do
+        raise ArgumentError,
+              "`#{option}:` for #{inspect(schema)} must be a list of field names as atoms, " <>
+                "got: #{Macro.to_string(fields)}"
+      end
+    end
+
+    # The option is code that runs inside the generated tools. What can be checked
+    # here is; the value of any other expression is checked on each call.
+    defp validate_field_authorize!(schema, value) do
+      unless field_authorize?(value) do
+        raise ArgumentError,
+              "`field_authorize:` for #{inspect(schema)} must be a function that takes an " <>
+                "actor and a field, such as `fn actor, field -> ... end` or " <>
+                "`&MyApp.Policy.show?/2`, got: #{Macro.to_string(value)}"
+      end
+    end
+
+    defp field_authorize?(nil), do: true
+    defp field_authorize?({:fn, _, clauses}), do: Enum.all?(clauses, &two_arguments?/1)
+    defp field_authorize?({:&, _, [{:/, _, [_function, arity]}]}), do: arity == 2
+    # A module, and a module attribute, which generated tool modules cannot read.
+    defp field_authorize?({name, _, _}) when name in [:__aliases__, :@], do: false
+    defp field_authorize?(value), do: is_tuple(value) or is_function(value, 2)
+
+    defp two_arguments?({:->, _, [[{:when, _, arguments}], _body]}), do: length(arguments) == 3
+    defp two_arguments?({:->, _, [arguments, _body]}), do: length(arguments) == 2
 
     defp filter_actions_for_readonly(actions, true) do
       Enum.filter(actions, fn action -> action in [:list, :get] end)
@@ -481,18 +554,11 @@ if Code.ensure_loaded?(Ecto) do
     def parse_auth_config(handler), do: Authorization.parse_handler_for_global(handler)
 
     defp filter_fields(introspection, opts) do
-      only = Keyword.get(opts, :only)
-      except = Keyword.get(opts, :except, [])
+      fields = opts[:only] || introspection.fields -- [:inserted_at, :updated_at]
 
-      case only do
-        nil ->
-          Enum.reject(introspection.fields, fn f ->
-            f in except or f in [:inserted_at, :updated_at]
-          end)
-
-        whitelist ->
-          Enum.filter(whitelist, fn f -> f in introspection.fields end)
-      end
+      Enum.filter(fields, fn f ->
+        f in introspection.fields and f not in (opts[:except] || [])
+      end)
     end
 
     defp filter_writable_fields(introspection, opts) do
@@ -510,17 +576,54 @@ if Code.ensure_loaded?(Ecto) do
     # Fields kept in read results. Unlike `exposed_fields` (which drives params and
     # drops timestamps), this preserves timestamps unless explicitly excluded.
     defp resolve_result_fields(introspection, opts) do
-      only = Keyword.get(opts, :only)
-      except = Keyword.get(opts, :except, [])
+      if opts[:only] || opts[:except] not in [nil, []] do
+        fields = opts[:only] || introspection.fields
 
-      case only do
-        nil -> result_fields_from_except(introspection.fields, except)
-        whitelist -> Enum.filter(whitelist, fn f -> f in introspection.fields end)
+        Enum.filter(fields, fn f ->
+          f in introspection.fields and f not in (opts[:except] || [])
+        end)
+      else
+        :all
       end
     end
 
-    defp result_fields_from_except(_fields, []), do: nil
-    defp result_fields_from_except(fields, except), do: Enum.reject(fields, &(&1 in except))
+    # Associations that the options ask for. They are shown when they are loaded.
+    defp visible_associations(introspection, created, opts) do
+      preloadable =
+        case resolve_preloadable(introspection, opts) do
+          false -> []
+          :all -> Enum.map(introspection.associations, & &1.field)
+          names -> Enum.map(names, &(&1 |> to_string() |> String.to_atom()))
+        end
+
+      created = if created, do: Enum.map(created, & &1.field), else: []
+
+      Enum.uniq(preload_names(opts[:preload]) ++ preloadable ++ created) --
+        (opts[:except] || [])
+    end
+
+    # `[:posts, comments: [:author]]`, as code: `posts`, `comments` and `author`.
+    defp preload_names(preloads) when is_list(preloads),
+      do: Enum.flat_map(preloads, &preload_names/1)
+
+    defp preload_names({name, nested}) when is_atom(name), do: [name | preload_names(nested)]
+    defp preload_names(name) when is_atom(name) and name not in [nil, true, false], do: [name]
+    defp preload_names(_query), do: []
+
+    # What an insert may set: also associations created along with the record, and a
+    # primary key that the client has to choose because nothing generates it.
+    defp creatable_fields(schema, exposed_fields, writable_fields, associations) do
+      generated =
+        case schema.__schema__(:autogenerate_id) do
+          {field, _source, _type} -> [field]
+          nil -> []
+        end ++ Enum.flat_map(schema.__schema__(:autogenerate), fn {fields, _} -> fields end)
+
+      chosen = Enum.filter(schema.__schema__(:primary_key), &(&1 in exposed_fields)) -- generated
+      nested = if associations, do: Enum.map(associations, & &1.field), else: []
+
+      writable_fields ++ chosen ++ nested
+    end
 
     defp determine_resource_name(schema, as_name) do
       base_name =
@@ -651,21 +754,7 @@ if Code.ensure_loaded?(Ecto) do
       params = Params.generate_params(action, config)
       auth_block = generate_authorization_block(action, config)
 
-      base_handler = Handlers.select(action, config)
-
-      handler =
-        base_handler
-        |> then(fn h ->
-          if config.field_authorize,
-            do: Handlers.wrap_with_field_auth(h, config.field_authorize),
-            else: h
-        end)
-        |> then(fn h ->
-          case config.result_fields do
-            nil -> h
-            fields -> Handlers.wrap_with_field_filter(h, fields)
-          end
-        end)
+      handler = action |> Handlers.select(config) |> Handlers.wrap_with_field_access(config)
 
       quote do
         tool unquote(tool_name) do

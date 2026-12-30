@@ -87,7 +87,7 @@ if Code.ensure_loaded?(Ecto) do
 
       quote do
         fn params, actor, scope ->
-          opts = unquote(scope_expr(config.scope))
+          opts = [access: access] ++ unquote(scope_expr(config.scope))
           unquote(orderable_expr(action, config))
           unquote(preload_expr)
           unquote(extra_expr)
@@ -110,7 +110,7 @@ if Code.ensure_loaded?(Ecto) do
 
       quote do
         fn params, actor, scope ->
-          opts = unquote(scope_expr(config.scope))
+          opts = [access: access] ++ unquote(scope_expr(config.scope))
 
           opts =
             opts ++
@@ -135,7 +135,7 @@ if Code.ensure_loaded?(Ecto) do
 
       quote do
         fn params, actor, scope ->
-          opts = unquote(scope_expr(config.scope))
+          opts = [access: access] ++ unquote(scope_expr(config.scope))
           opts = Keyword.put(opts, :batch_size, unquote(config.batch_size))
           unquote(repo_expr)
           apply(Ectomancer.Repo, unquote(action), [unquote(config.schema), params, opts])
@@ -168,7 +168,7 @@ if Code.ensure_loaded?(Ecto) do
 
       quote do
         fn params, actor, scope ->
-          opts = unquote(scope_expr(config.scope))
+          opts = [access: access] ++ unquote(scope_expr(config.scope))
           unquote(orderable_expr(action, config))
           unquote(preload_expr)
           {include, clean_params} = Map.pop(params, "include", nil)
@@ -204,7 +204,7 @@ if Code.ensure_loaded?(Ecto) do
 
       quote do
         fn params, actor, scope ->
-          opts = unquote(scope_expr(config.scope))
+          opts = [access: access] ++ unquote(scope_expr(config.scope))
           unquote(orderable_expr(action, config))
           unquote(preload_expr)
           {include, clean_params} = Map.pop(params, "include", nil)
@@ -226,25 +226,22 @@ if Code.ensure_loaded?(Ecto) do
     # `order_by` must be resolved against the fields visible in results — not
     # every schema field (a caller could order by, and bisect, a field hidden
     # with `except:`), and not the narrower filterable allowlist (ordering by
-    # `inserted_at` is a common request on a bare expose — see #174). When
-    # `field_authorize` is configured the allowlist is narrowed per-actor so a
-    # denied field cannot control row ordering either.
+    # `inserted_at` is a common request on a bare expose — see #174). A field that
+    # `field_authorize` denies to the actor cannot control row ordering either.
     defp orderable_expr(:list, config) do
-      fields = config.result_fields || config.introspection.fields
-
-      if config.field_authorize do
-        quote do
-          allowed =
-            Enum.filter(unquote(fields), fn field ->
-              Ectomancer.FieldAuth.field_allowed?(actor, field, unquote(config.field_authorize))
-            end)
-
-          opts = Keyword.put(opts, :orderable, allowed)
+      fields =
+        case config.field_access.fields do
+          :all -> config.introspection.fields
+          fields -> fields
         end
-      else
-        quote do
-          opts = Keyword.put(opts, :orderable, unquote(fields))
-        end
+
+      quote do
+        opts =
+          Keyword.put(
+            opts,
+            :orderable,
+            Enum.filter(unquote(fields), &Ectomancer.FieldAccess.allowed?(access, &1))
+          )
       end
     end
 
@@ -252,25 +249,31 @@ if Code.ensure_loaded?(Ecto) do
       quote(do: :ok)
     end
 
+    # Binds `access`, which the handlers above pass to the repo, and applies the same
+    # rules to the result and to errors. Every generated tool goes through here.
     @doc false
-    def wrap_with_field_auth(base_handler, field_auth_fn) do
+    def wrap_with_field_access(base_handler, config) do
       quote do
         fn params, actor, scope ->
-          with {:ok, data} <- unquote(base_handler).(params, actor, scope) do
-            {:ok, Ectomancer.FieldAuth.filter_fields(data, actor, unquote(field_auth_fn))}
+          access = unquote(access_expr(config))
+
+          case unquote(base_handler).(params, actor, scope) do
+            {:ok, data} -> {:ok, Ectomancer.FieldAccess.redact(access, data)}
+            {:error, reason} -> {:error, Ectomancer.FieldAccess.redact_error(access, reason)}
           end
         end
       end
     end
 
-    @doc false
-    def wrap_with_field_filter(base_handler, allowed_fields) do
+    defp access_expr(%{field_authorize: nil} = config), do: Macro.escape(config.field_access)
+
+    defp access_expr(config) do
       quote do
-        fn params, actor, scope ->
-          with {:ok, data} <- unquote(base_handler).(params, actor, scope) do
-            {:ok, Ectomancer.Output.filter_fields(data, unquote(allowed_fields))}
-          end
-        end
+        Ectomancer.FieldAccess.for_actor(
+          unquote(Macro.escape(config.field_access)),
+          actor,
+          unquote(config.field_authorize)
+        )
       end
     end
   end

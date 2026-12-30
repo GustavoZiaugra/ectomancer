@@ -126,10 +126,26 @@ defmodule Ectomancer.FieldAuthTest do
       assert Ectomancer.FieldAuth.filter_fields(user, %{}, nil) == user
     end
 
-    test "invalid auth_fn (not arity-2 function) returns data unchanged" do
+    test "invalid auth_fn (not arity-2 function) raises" do
       user = %User{email: "a@b.com"}
-      assert Ectomancer.FieldAuth.filter_fields(user, %{}, fn x -> x end) == user
-      assert Ectomancer.FieldAuth.filter_fields(user, %{}, :not_a_fn) == user
+
+      for invalid <- [fn x -> x end, :not_a_fn, false] do
+        assert_raise ArgumentError, fn ->
+          Ectomancer.FieldAuth.filter_fields(user, %{}, invalid)
+        end
+
+        assert_raise ArgumentError, fn ->
+          Ectomancer.FieldAuth.field_allowed?(%{}, :email, invalid)
+        end
+      end
+    end
+
+    test "filters batch results and nested records" do
+      user = %User{email: "a@b.com", salary: 100}
+      batch = %{succeeded: [%{status: :ok, record: user}], failed: [], total: 1}
+
+      result = Ectomancer.FieldAuth.filter_fields(batch, %{}, fn _, field -> field == :email end)
+      assert result == %{batch | succeeded: [%{status: :ok, record: %{email: "a@b.com"}}]}
     end
 
     test "plain map returns data unchanged" do

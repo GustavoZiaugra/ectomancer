@@ -254,6 +254,26 @@ defmodule Ectomancer.ObanBridgeTest do
     end
   end
 
+  describe "list_stuck_jobs/1 limit" do
+    defmodule QueryRepo do
+      def all(query) do
+        send(self(), {:limit, query.limit.params})
+        []
+      end
+    end
+
+    test "is never negative or above the maximum" do
+      original = Application.get_env(:ectomancer, :repo)
+      Application.put_env(:ectomancer, :repo, QueryRepo)
+      on_exit(fn -> Application.put_env(:ectomancer, :repo, original) end)
+
+      for {limit, expected} <- [{-1, 0}, {5, 5}, {1000, 100}, {nil, 100}] do
+        assert {:ok, %{count: 0}} = ObanBridge.list_stuck_jobs(%{limit: limit})
+        assert_received {:limit, [{^expected, :integer}]}
+      end
+    end
+  end
+
   describe "API with repo configured" do
     setup do
       original_env = Application.get_env(:ectomancer, :repo)
