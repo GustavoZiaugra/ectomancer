@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- `Ectomancer.Plug.WebSocket` answers messages it cannot accept with JSON-RPC
+  errors that carry the request `id`: `-32601` for an unknown method, `-32600` for
+  an invalid request, and `-32700` for invalid JSON. All of them used to get
+  `"error": "Invalid JSON"` with a `null` id.
+- `Ectomancer.Plug.WebSocket` no longer answers notifications, and passes them to
+  the session. Each one, including `notifications/initialized`, used to be dropped
+  and answered with an error that was not a JSON-RPC message.
+- When one WebSocket frame contains several requests, all of them are answered
+  instead of only the first.
+
 ## [3.0.6] - 2026-12-29
 
 ### Fixed

@@ -55,8 +55,10 @@ if Code.ensure_loaded?(Phoenix.Socket.Transport) do
 
     @behaviour Phoenix.Socket.Transport
 
+    require Anubis.MCP.Message
     require Logger
 
+    alias Anubis.MCP.Error
     alias Anubis.MCP.ID
     alias Anubis.MCP.Message
     alias Anubis.Server.Supervisor, as: ServerSupervisor
@@ -130,47 +132,43 @@ if Code.ensure_loaded?(Phoenix.Socket.Transport) do
     @impl Phoenix.Socket.Transport
     def handle_in({message, opts}, state) when is_binary(message) and is_list(opts) do
       case Message.decode(message) do
-        {:ok, [decoded]} ->
-          dispatch_to_session(decoded, state)
-
-        {:ok, messages} when is_list(messages) ->
-          dispatch_messages_to_session(messages, state)
-
-        {:error, _reason} ->
-          {:reply, :ok, {:text, ~s({"error":"Invalid JSON","jsonrpc":"2.0","id":null})}, state}
+        {:ok, messages} -> messages |> Enum.flat_map(&dispatch(&1, state)) |> reply(state)
+        {:error, reason} -> message |> decode_error(reason) |> reply(state)
       end
     end
 
-    defp dispatch_to_session(decoded, state) do
-      context = build_context(state)
+    # Returns the frames to send back. Only requests are answered: JSON-RPC does
+    # not allow a reply to a notification or to a response.
+    defp dispatch(decoded, state) when Message.is_request(decoded) do
+      request = {:mcp_request, decoded, build_context(state)}
 
-      case GenServer.call(state.session_pid, {:mcp_request, decoded, context}, state.timeout) do
-        {:ok, response} when is_binary(response) ->
-          {:reply, :ok, {:text, response}, state}
-
-        {:ok, nil} ->
-          {:reply, :ok, {:text, "{}"}, state}
-
-        {:error, error} ->
-          {:reply, :ok, {:text, encode_error(error)}, state}
+      case GenServer.call(state.session_pid, request, state.timeout) do
+        {:ok, response} when is_binary(response) -> [response]
+        {:ok, nil} -> []
+        {:error, error} -> [encode_error(error, decoded["id"])]
       end
     end
 
-    defp dispatch_messages_to_session(messages, state) do
-      context = build_context(state)
+    defp dispatch(decoded, state) do
+      type = if Message.is_notification(decoded), do: :mcp_notification, else: :mcp_response
+      GenServer.cast(state.session_pid, {type, decoded, build_context(state)})
+      []
+    end
 
-      Enum.reduce_while(messages, {:ok, state}, fn msg, {:ok, _acc_state} ->
-        case GenServer.call(state.session_pid, {:mcp_request, msg, context}, state.timeout) do
-          {:ok, response} when is_binary(response) ->
-            {:halt, {:reply, :ok, {:text, response}, state}}
+    defp decode_error(message, reason) do
+      case Jason.decode(message) do
+        {:ok, %{"method" => _} = notification} when not is_map_key(notification, "id") -> []
+        {:ok, %{"id" => id}} when is_binary(id) or is_integer(id) -> [encode_error(reason, id)]
+        _ -> [encode_error(reason, nil)]
+      end
+    end
 
-          {:ok, nil} ->
-            {:cont, {:ok, state}}
+    defp reply([], state), do: {:ok, state}
 
-          {:error, error} ->
-            {:halt, {:reply, :ok, {:text, encode_error(error)}, state}}
-        end
-      end)
+    defp reply([frame | rest], state) do
+      # A callback can only return one frame; handle_info/2 pushes the others
+      Enum.each(rest, &send(self(), {:mcp_notification, &1}))
+      {:reply, :ok, {:text, frame}, state}
     end
 
     @impl Phoenix.Socket.Transport
@@ -226,11 +224,13 @@ if Code.ensure_loaded?(Phoenix.Socket.Transport) do
       }
     end
 
-    defp encode_error(%{__struct__: _} = error) do
-      error |> Map.drop([:__struct__]) |> Jason.encode!()
-    end
+    defp encode_error(reason, id) do
+      error =
+        if reason in [:parse_error, :invalid_request, :method_not_found],
+          do: Error.protocol(reason),
+          else: Error.wrap_reason(reason)
 
-    defp encode_error(map) when is_map(map), do: Jason.encode!(map)
-    defp encode_error(binary) when is_binary(binary), do: binary
+      error |> Error.build_json_rpc(id) |> Jason.encode!()
+    end
   end
 end
