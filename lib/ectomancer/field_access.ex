@@ -10,7 +10,8 @@ defmodule Ectomancer.FieldAccess do
   # `only:` and `except:` name fields of that schema, so other records need rules
   # of their own:
   #
-  #   * embeds are part of the row: everything except the names in `except:`
+  #   * embeds are part of the row: everything except the names in `except:`. That
+  #     includes embedded schemas that a custom type loads
   #   * associated records with `except:`: everything except those names
   #   * associated records with `only:`: just the names in `only:`
   #
@@ -88,9 +89,16 @@ defmodule Ectomancer.FieldAccess do
   def redact(access, %{succeeded: succeeded, failed: failed} = batch) do
     %{
       batch
-      | succeeded: redact(access, succeeded),
+      | succeeded: Enum.map(succeeded, &redact_success(access, &1)),
         failed: Enum.map(failed, &redact_failure(access, &1))
     }
+  end
+
+  # A `scope:` with its own `select` can return rows as plain maps.
+  def redact(%{schema: schema} = access, row) when is_map(row) and not is_nil(schema) do
+    for {key, value} <- row, row_key_shown?(access, key), into: %{} do
+      {key, redact_value(access, value, :association)}
+    end
   end
 
   def redact(access, data), do: redact_value(access, data, :association)
@@ -106,10 +114,22 @@ defmodule Ectomancer.FieldAccess do
 
   def redact_error(_access, reason), do: reason
 
+  defp redact_success(access, success) do
+    Map.replace_lazy(success, :record, &redact(access, &1))
+  end
+
   defp redact_failure(access, failure) do
     failure
     |> Map.replace_lazy(:input, &redact_input(access, access.schema, &1, :association))
     |> Map.replace_lazy(:errors, &redact_errors(access, access.schema, &1, :association))
+  end
+
+  # Keys that are not fields are names that the `select` chose.
+  defp row_key_shown?(access, key) do
+    case find_field(access.schema, key) do
+      nil -> true
+      field -> named?(access, access.schema, field, :association) and allowed?(access, field)
+    end
   end
 
   defp redact_record(access, module, record, kind) do
@@ -117,14 +137,18 @@ defmodule Ectomancer.FieldAccess do
         field != :__meta__,
         shown?(access, module, field, value, kind),
         into: %{} do
-      {field, redact_value(access, value, nested_kind(module, field, kind))}
+      {field, redact_value(access, value, value_kind(module, field))}
     end
   end
 
   # `kind` tells whether a nested record is part of the row (`:embed`) or a row
   # of its own (`:association`).
   defp redact_value(access, %{__struct__: module} = value, kind) do
-    if schema?(module), do: redact_record(access, module, value, kind), else: value
+    cond do
+      not schema?(module) -> value
+      embedded?(module) -> redact_record(access, module, value, :embed)
+      true -> redact_record(access, module, value, kind)
+    end
   end
 
   defp redact_value(access, value, kind) when is_list(value) do
@@ -137,12 +161,8 @@ defmodule Ectomancer.FieldAccess do
 
   defp redact_value(_access, value, _kind), do: value
 
-  # Everything inside an embed belongs to the row, except associations.
-  defp nested_kind(module, field, :embed) do
-    if field in module.__schema__(:associations), do: :association, else: :embed
-  end
-
-  defp nested_kind(module, field, :association) do
+  # A table schema can be used as an embed too.
+  defp value_kind(module, field) do
     if schema?(module) and field in module.__schema__(:embeds), do: :embed, else: :association
   end
 
@@ -162,13 +182,19 @@ defmodule Ectomancer.FieldAccess do
   defp named?(%{schema: schema, fields: :all}, schema, _field, _kind), do: true
 
   defp named?(%{schema: schema} = access, schema, field, _kind) do
-    field in access.fields or field in access.associations
+    field in access.fields or asked_for?(access, schema, field)
   end
 
-  defp named?(access, _module, field, kind) do
+  defp named?(access, module, field, kind) do
     field not in access.except and
       (is_nil(access.only) or kind == :embed or field in access.only or
-         field in access.associations)
+         asked_for?(access, module, field))
+  end
+
+  # `associations` also has the names of nested preloads, and another schema can have
+  # an ordinary field with such a name.
+  defp asked_for?(access, module, field) do
+    field in access.associations and association?(module, field)
   end
 
   ## Errors and echoed input
@@ -179,7 +205,7 @@ defmodule Ectomancer.FieldAccess do
 
     shown =
       Map.new(shown, fn {field, messages} ->
-        {field, redact_messages(access, module, field, messages, kind)}
+        {field, redact_messages(access, module, field, messages)}
       end)
 
     # The client still has to learn that the record was refused.
@@ -190,23 +216,23 @@ defmodule Ectomancer.FieldAccess do
 
   defp redact_errors(_access, _module, reason, _kind), do: reason
 
-  # Errors can also have keys that are not fields, such as `:base`.
+  # Errors can also have keys that are not fields, such as `:base`. Without `only:`,
+  # just the names in `except:` are hidden: virtual fields and associations are not
+  # part of the result, but "org does not exist" is useful to the client.
   defp error_shown?(access, module, field, kind) do
-    if field?(module, field),
-      do: named?(access, module, field, kind) and allowed?(access, field),
-      else: field not in access.except
+    cond do
+      field in access.except -> false
+      not field?(module, field) -> true
+      is_nil(access.only) -> allowed?(access, field)
+      true -> named?(access, module, field, kind) and allowed?(access, field)
+    end
   end
 
   # Errors of nested changesets are maps, in a list for a "many" relation.
-  defp redact_messages(access, module, field, messages, kind) do
-    case related(module, field) do
-      nil ->
-        messages
-
-      related ->
-        kind = nested_kind(module, field, kind)
-
-        map_nested(messages, &redact_errors(access, related, &1, kind))
+  defp redact_messages(access, module, field, messages) do
+    case relation(module, field) do
+      nil -> messages
+      {related, _, kind} -> map_records(messages, &redact_errors(access, related, &1, kind))
     end
   end
 
@@ -214,23 +240,27 @@ defmodule Ectomancer.FieldAccess do
   defp redact_input(access, module, input, kind) when is_map(input) and not is_struct(input) do
     for {key, value} <- input,
         field = find_field(module, key),
-        field in module.__schema__(:primary_key) or
+        primary_key?(module, field) or
           (named?(access, module, field, kind) and allowed?(access, field)),
         into: %{} do
-      {key, redact_nested_input(access, module, field, value, kind)}
+      {key, redact_nested_input(access, module, field, value)}
     end
   end
 
   defp redact_input(_access, _module, input, _kind), do: input
 
-  defp redact_nested_input(access, module, field, value, kind) do
-    case related(module, field) do
+  defp redact_nested_input(access, module, field, value) do
+    case relation(module, field) do
       nil ->
         value
 
-      related ->
-        kind = nested_kind(module, field, kind)
-        map_nested(value, &redact_input(access, related, &1, kind))
+      {related, :many, kind} when is_map(value) ->
+        for {index, nested} <- value, is_map(nested), into: %{} do
+          {index, redact_input(access, related, nested, kind)}
+        end
+
+      {related, _, kind} ->
+        map_records(value, &redact_input(access, related, &1, kind))
     end
   end
 
@@ -256,61 +286,81 @@ defmodule Ectomancer.FieldAccess do
         named?(access, module, field, kind),
         into: %{} do
       unless allowed?(access, field), do: throw({:field_not_allowed, field})
-      {key, permit_nested!(access, module, field, value, kind)}
+      {key, permit_nested!(access, module, field, value)}
     end
   end
 
-  defp permit_nested!(access, module, field, value, kind) do
-    case related(module, field) do
+  defp permit_nested!(access, module, field, value) do
+    case relation(module, field) do
       nil ->
         value
 
-      related ->
-        kind = nested_kind(module, field, kind)
-        map_nested(value, &permit_fields!(access, related, &1, kind))
+      # Ecto takes the values of a map as the records, whatever its keys are.
+      {related, :many, kind} when is_map(value) ->
+        Map.new(value, fn {index, nested} ->
+          {index, map_records(nested, &permit_fields!(access, related, &1, kind))}
+        end)
+
+      {related, _, kind} ->
+        map_records(value, &permit_fields!(access, related, &1, kind))
     end
   end
 
   ## Schemas
 
-  defp map_nested(values, fun) when is_list(values), do: Enum.map(values, &map_nested(&1, fun))
+  defp map_records(values, fun) when is_list(values), do: Enum.map(values, &map_records(&1, fun))
+  defp map_records(value, fun) when is_map(value) and not is_struct(value), do: fun.(value)
+  defp map_records(value, _fun), do: value
 
-  defp map_nested(value, fun) when is_map(value) and not is_struct(value) do
-    if indexed?(value),
-      do: Map.new(value, fn {index, nested} -> {index, map_nested(nested, fun)} end),
-      else: fun.(value)
-  end
-
-  defp map_nested(value, _fun), do: value
-
-  # Ecto also casts "many" relations from maps like `%{"0" => %{...}}`.
-  defp indexed?(map) do
-    map != %{} and Enum.all?(map, fn {key, value} -> index?(key) and is_map(value) end)
-  end
-
-  defp index?(key) when is_integer(key), do: true
-  defp index?(key) when is_binary(key), do: match?({_, ""}, Integer.parse(key))
-  defp index?(_key), do: false
-
+  # `FieldAuth.filter_fields/3` does not know the schema of a batch. Then every name
+  # that exists as an atom counts as a field, and every map as a nested record.
+  #
   # Never creates atoms from client input.
+  defp find_field(nil, name) when is_atom(name), do: name
+
+  defp find_field(nil, name) do
+    String.to_existing_atom(name)
+  rescue
+    ArgumentError -> nil
+  end
+
   defp find_field(module, name) do
     name = to_string(name)
     module |> struct_fields() |> Enum.find(&(Atom.to_string(&1) == name))
   end
 
+  defp field?(nil, field), do: field != :base
   defp field?(module, field), do: field in struct_fields(module)
+
+  defp primary_key?(nil, _field), do: false
+  defp primary_key?(module, field), do: field in module.__schema__(:primary_key)
 
   defp struct_fields(module) do
     module.__struct__() |> Map.from_struct() |> Map.keys() |> List.delete(:__meta__)
   end
 
-  defp related(module, field) do
+  # The schema, cardinality and kind of the records in a field.
+  defp relation(nil, _field), do: {nil, :one, :association}
+
+  defp relation(module, field) do
     cond do
-      embed = module.__schema__(:embed, field) -> embed.related
-      association = module.__schema__(:association, field) -> Map.get(association, :related)
-      true -> nil
+      embed = module.__schema__(:embed, field) ->
+        {embed.related, embed.cardinality, :embed}
+
+      association = module.__schema__(:association, field) ->
+        related = Map.get(association, :related)
+        related && {related, association.cardinality, :association}
+
+      true ->
+        nil
     end
   end
+
+  defp association?(module, field) do
+    schema?(module) and field in module.__schema__(:associations)
+  end
+
+  defp embedded?(module), do: is_nil(module.__schema__(:source))
 
   defp schema?(module), do: function_exported?(module, :__schema__, 1)
 end

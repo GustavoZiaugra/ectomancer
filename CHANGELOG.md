@@ -56,6 +56,7 @@ your server.
 - `field_authorize:` applies to batch results, embeds, and preloaded associations.
 - Fields hidden with `only:` or `except:` are left out of validation errors and of
   the input that batch tools echo.
+- The same rules apply to rows that a `scope:` selects as plain maps.
 - `batch_create` and `batch_update` write the same fields as `create` and `update`.
   Hidden and unknown fields are dropped, also inside embeds.
 - Fields that `field_authorize:` denies to the actor cannot be used in filters or

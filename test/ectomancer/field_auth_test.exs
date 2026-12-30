@@ -148,6 +148,23 @@ defmodule Ectomancer.FieldAuthTest do
       assert result == %{batch | succeeded: [%{status: :ok, record: %{email: "a@b.com"}}]}
     end
 
+    test "filters the input and errors of failed batch records" do
+      failed = %{
+        status: :error,
+        input: %{"email" => "a", "salary" => 1, "address" => %{"salary" => 1, "email" => "b"}},
+        errors: %{email: ["is invalid"], salary: ["is invalid"], base: ["is odd"]}
+      }
+
+      batch = %{succeeded: [], failed: [failed, %{failed | errors: :not_found}], total: 2}
+
+      assert %{failed: [first, second]} =
+               Ectomancer.FieldAuth.filter_fields(batch, %{}, fn _, field -> field != :salary end)
+
+      assert first.input == %{"email" => "a", "address" => %{"email" => "b"}}
+      assert first.errors == %{email: ["is invalid"], base: ["is odd", "is invalid"]}
+      assert second.errors == :not_found
+    end
+
     test "plain map returns data unchanged" do
       map = %{email: "a@b.com", secret: "x"}
       assert Ectomancer.FieldAuth.filter_fields(map, %{}, fn _, _ -> false end) == map

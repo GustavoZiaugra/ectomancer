@@ -444,9 +444,13 @@ if Code.ensure_loaded?(Ecto) do
     defp field_authorize?(nil), do: true
     defp field_authorize?({:fn, _, clauses}), do: Enum.all?(clauses, &two_arguments?/1)
     defp field_authorize?({:&, _, [{:/, _, [_function, arity]}]}), do: arity == 2
-    # A module, and a module attribute, which generated tool modules cannot read.
-    defp field_authorize?({name, _, _}) when name in [:__aliases__, :@], do: false
-    defp field_authorize?(value), do: is_tuple(value) or is_function(value, 2)
+    # A module, a literal tuple or map, and a module attribute, which generated tool
+    # modules cannot read.
+    defp field_authorize?({name, _, _}) when name in [:__aliases__, :@, :{}, :%{}, :%, :<<>>],
+      do: false
+
+    defp field_authorize?({_name, _meta, _arguments}), do: true
+    defp field_authorize?(value), do: is_function(value, 2)
 
     defp two_arguments?({:->, _, [[{:when, _, arguments}], _body]}), do: length(arguments) == 3
     defp two_arguments?({:->, _, [arguments, _body]}), do: length(arguments) == 2
