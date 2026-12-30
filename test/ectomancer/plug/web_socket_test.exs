@@ -96,13 +96,67 @@ defmodule Ectomancer.Plug.WebSocketTest do
     assert %{"message" => "hi"} = call_whoami(state, 4)
   end
 
-  test "answers invalid JSON with an error frame" do
+  test "answers messages it cannot accept with a JSON-RPC error" do
     state = open_session()
 
-    assert {:reply, :ok, {:text, body}, ^state} =
-             WebSocket.handle_in({"{nope", opcode: :text}, state)
+    for {message, code, id} <- [
+          {~s({"jsonrpc":"2.0","id":7,"method":"no/such"}), -32_601, 7},
+          {~s({"jsonrpc":"2.0","id":"abc","method":"no/such"}), -32_601, "abc"},
+          {~s({"jsonrpc":"2.0","id":8,"method":"tools/call","params":{}}), -32_600, 8},
+          {~s({"id":9,"method":"tools/list"}), -32_600, 9},
+          {~s({"jsonrpc":"2.0","id":{"a":1},"method":"ping"}), -32_600, nil},
+          {~s([{"jsonrpc":"2.0","id":10,"method":"ping"}]), -32_600, nil},
+          {"42", -32_600, nil},
+          {"{nope", -32_700, nil}
+        ] do
+      assert %{"jsonrpc" => "2.0", "error" => error, "id" => ^id} = send_frame(state, message)
+      assert %{"code" => ^code, "message" => text} = error
+      assert is_binary(text)
+    end
 
-    assert %{"error" => "Invalid JSON", "id" => nil} = Jason.decode!(body)
+    assert %{"message" => "hi"} = call_whoami(state, 11)
+  end
+
+  test "does not answer notifications or responses" do
+    state = open_session()
+
+    for message <- [
+          ~s({"jsonrpc":"2.0","method":"notifications/initialized"}),
+          ~s({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":99}}),
+          ~s({"jsonrpc":"2.0","method":"notifications/no_such"}),
+          ~s({"jsonrpc":"2.0","id":99,"result":{}}),
+          ~s({"jsonrpc":"2.0","id":99,"error":{"code":-32603,"message":"failed"}})
+        ] do
+      assert WebSocket.handle_in({message, opcode: :text}, state) == {:ok, state}
+    end
+
+    refute_received {:mcp_notification, _}
+    assert %{"message" => "hi"} = call_whoami(state, 2)
+  end
+
+  test "hands notifications to the session" do
+    state = open_session()
+    :erlang.trace(state.session_pid, true, [:receive])
+
+    message = ~s({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":99}})
+    WebSocket.handle_in({message, opcode: :text}, state)
+
+    assert_receive {:trace, _, :receive,
+                    {:"$gen_cast",
+                     {:mcp_notification, %{"method" => "notifications/cancelled"}, _context}}}
+  end
+
+  test "answers every request in a frame" do
+    state = open_session()
+    frame = Enum.map_join(2..4, "\n", &~s({"jsonrpc":"2.0","id":#{&1},"method":"ping"}))
+
+    assert %{"id" => 2, "result" => %{}} = send_frame(state, frame)
+
+    for id <- 3..4 do
+      assert_received {:mcp_notification, _} = message
+      assert {:push, {:text, body}, ^state} = WebSocket.handle_info(message, state)
+      assert %{"id" => ^id, "result" => %{}} = Jason.decode!(body)
+    end
   end
 
   test "pushes server notifications and ignores other messages" do
@@ -151,7 +205,7 @@ defmodule Ectomancer.Plug.WebSocketTest do
     assert response["result"]["serverInfo"]["name"] == "socket-mcp"
 
     notification = Jason.encode!(%{jsonrpc: "2.0", method: "notifications/initialized"})
-    WebSocket.handle_in({notification, opcode: :text}, state)
+    assert WebSocket.handle_in({notification, opcode: :text}, state) == {:ok, state}
     state
   end
 
@@ -162,10 +216,12 @@ defmodule Ectomancer.Plug.WebSocketTest do
   end
 
   defp request(state, id, method, params \\ %{}) do
-    message = Jason.encode!(%{jsonrpc: "2.0", id: id, method: method, params: params})
+    send_frame(state, Jason.encode!(%{jsonrpc: "2.0", id: id, method: method, params: params}))
+  end
 
-    {:reply, :ok, {:text, response}, ^state} =
-      WebSocket.handle_in({message, opcode: :text}, state)
+  defp send_frame(state, frame) do
+    assert {:reply, :ok, {:text, response}, ^state} =
+             WebSocket.handle_in({frame, opcode: :text}, state)
 
     Jason.decode!(response)
   end
