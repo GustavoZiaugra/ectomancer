@@ -83,7 +83,7 @@ if Code.ensure_loaded?(Ecto) do
     end
 
     def generate_params(:create, config) do
-      writable_params = build_param_block(config.writable_fields, config.introspection.types)
+      writable_params = build_param_block(config.insertable_fields, config.introspection.types)
       assoc_params = build_assoc_params(config.associations)
 
       case assoc_params do
@@ -109,7 +109,7 @@ if Code.ensure_loaded?(Ecto) do
     end
 
     def generate_params(:upsert, config) do
-      build_param_block(config.writable_fields, config.introspection.types)
+      build_param_block(config.insertable_fields, config.introspection.types)
     end
 
     def generate_params(:destroy, config) do
@@ -139,7 +139,9 @@ if Code.ensure_loaded?(Ecto) do
     end
 
     def generate_params(:batch_destroy, config) do
-      if length(config.introspection.primary_key) > 1 do
+      primary_key = config.introspection.primary_key
+
+      if length(primary_key) > 1 do
         quote do
           param(:records, {:array, :map},
             required: true,
@@ -147,8 +149,10 @@ if Code.ensure_loaded?(Ecto) do
           )
         end
       else
+        key_type = Map.get(config.introspection.types, List.first(primary_key))
+
         quote do
-          param(:ids, :list,
+          param(:ids, unquote(Expose.get_ecto_type_for_param({:array, key_type})),
             required: true,
             description: "Array of record IDs to delete"
           )
@@ -199,7 +203,7 @@ if Code.ensure_loaded?(Ecto) do
     defp suffixes_for_type(:boolean), do: ["not"]
     defp suffixes_for_type(_), do: []
 
-    defp suffix_param_type("in", _type), do: :list
+    defp suffix_param_type("in", type), do: Expose.get_ecto_type_for_param({:array, type})
     defp suffix_param_type(_suffix, type), do: Expose.get_ecto_type_for_param(type)
 
     defp pk_params_block(config) do

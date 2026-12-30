@@ -332,6 +332,7 @@ if Code.ensure_loaded?(Ecto) do
       exposed_fields = filter_fields(introspection, opts)
       filterable_fields = filter_filterable_fields(exposed_fields, opts)
       writable_fields = filter_writable_fields(introspection, opts)
+      insertable_fields = writable_fields ++ chosen_key_fields(schema, exposed_fields)
       associations = resolve_associations(schema, opts)
 
       %{
@@ -340,6 +341,7 @@ if Code.ensure_loaded?(Ecto) do
         exposed_fields: exposed_fields,
         filterable_fields: filterable_fields,
         writable_fields: writable_fields,
+        insertable_fields: insertable_fields,
         field_access: %FieldAccess{
           schema: schema,
           fields: resolve_result_fields(introspection, opts),
@@ -349,7 +351,7 @@ if Code.ensure_loaded?(Ecto) do
           exposed: exposed_fields,
           filterable: filterable_fields,
           writable: writable_fields,
-          creatable: creatable_fields(schema, exposed_fields, writable_fields, associations)
+          creatable: insertable_fields ++ association_names(associations)
         },
         resource_name: determine_resource_name(schema, opts[:as]),
         namespace: opts[:namespace],
@@ -600,9 +602,7 @@ if Code.ensure_loaded?(Ecto) do
           names -> Enum.map(names, &(&1 |> to_string() |> String.to_atom()))
         end
 
-      created = if created, do: Enum.map(created, & &1.field), else: []
-
-      Enum.uniq(preload_names(opts[:preload]) ++ preloadable ++ created) --
+      Enum.uniq(preload_names(opts[:preload]) ++ preloadable ++ association_names(created)) --
         (opts[:except] || [])
     end
 
@@ -614,20 +614,15 @@ if Code.ensure_loaded?(Ecto) do
     defp preload_names(name) when is_atom(name) and name not in [nil, true, false], do: [name]
     defp preload_names(_query), do: []
 
-    # What an insert may set: also associations created along with the record, and a
-    # primary key that the client has to choose because nothing generates it.
-    defp creatable_fields(schema, exposed_fields, writable_fields, associations) do
-      generated =
-        case schema.__schema__(:autogenerate_id) do
-          {field, _source, _type} -> [field]
-          nil -> []
-        end ++ Enum.flat_map(schema.__schema__(:autogenerate), fn {fields, _} -> fields end)
-
-      chosen = Enum.filter(schema.__schema__(:primary_key), &(&1 in exposed_fields)) -- generated
-      nested = if associations, do: Enum.map(associations, & &1.field), else: []
-
-      writable_fields ++ chosen ++ nested
+    # An insert may also set a primary key that nothing generates.
+    defp chosen_key_fields(schema, exposed_fields) do
+      schema
+      |> SchemaIntrospection.chosen_primary_key()
+      |> Enum.filter(&(&1 in exposed_fields))
     end
+
+    defp association_names(false), do: []
+    defp association_names(associations), do: Enum.map(associations, & &1.field)
 
     defp determine_resource_name(schema, as_name) do
       base_name =
@@ -892,7 +887,14 @@ if Code.ensure_loaded?(Ecto) do
     def get_ecto_type_for_param(:binary_id), do: :string
     def get_ecto_type_for_param(:id), do: :integer
     def get_ecto_type_for_param(Ecto.UUID), do: :string
-    def get_ecto_type_for_param({:array, _}), do: :list
+
+    def get_ecto_type_for_param({:array, inner}) do
+      case get_ecto_type_for_param(inner) do
+        type when type in [:integer, :float, :boolean] -> {:array, {:or_string, type}}
+        type -> {:array, type}
+      end
+    end
+
     def get_ecto_type_for_param(:map), do: :map
     def get_ecto_type_for_param(_), do: :string
 
