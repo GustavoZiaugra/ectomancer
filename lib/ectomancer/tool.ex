@@ -63,17 +63,28 @@ if Code.ensure_loaded?(Ecto) do
             {:ok, "Public data"}
           end)
         end
+
+    A policy for the whole server (`use Ectomancer, authorize: ...`) also applies to
+    custom tools. A tool with its own `authorize` must pass both, and a tool with
+    `authorize(:none)` is public.
+
+    The `action` comes from the first word of the tool name, see
+    `Ectomancer.Authorization`. When a policy returns a scope, a handler with three
+    arguments (`fn params, actor, scope -> ... end`) receives it. Ectomancer cannot
+    apply it for you, because it does not know which queries a custom tool runs.
     """
     defmacro tool(name, do: block) do
       tool_name_str = to_string(name)
+      tool = parse_tool_block(block, __CALLER__)
+      action = tool.generated_action || tool_action_from_name(tool_name_str)
 
-      {description, params, auth_handler, parent_auth_handler, handler_ast} =
-        parse_tool_block(block)
+      {auth_handler, parent_auth_handler} =
+        tool_authorization(tool, action, __CALLER__.module)
 
-      peri_schema = build_peri_schema(params)
-      json_schema = build_json_schema(params)
-
-      action = tool_action_from_name(tool_name_str)
+      description = tool.description
+      handler_ast = tool.handler
+      peri_schema = build_peri_schema(tool.params)
+      json_schema = build_json_schema(tool.params)
 
       quote do
         tool_module_name =
@@ -275,7 +286,7 @@ if Code.ensure_loaded?(Ecto) do
               actor,
               action,
               handler: unquote(auth_handler),
-              parent_auth: [handler: unquote(parent_auth_handler)]
+              parent_auth: unquote(parent_auth_options(parent_auth_handler))
             )
           end
         end
@@ -288,42 +299,91 @@ if Code.ensure_loaded?(Ecto) do
       end
     end
 
-    defp parse_tool_block(block) do
+    # One or more handlers, from the broadest level to the most specific one
+    defp parent_auth_options(handlers) do
+      handlers
+      |> List.wrap()
+      |> Enum.reduce([], fn handler, parent -> [handler: handler, parent_auth: parent] end)
+    end
+
+    # Tools from expose, expose_routes and expose_oban_jobs already include the
+    # server-level policy, or left it out on purpose.
+    defp tool_authorization(%{generated_action: action} = tool, _action, _module)
+         when not is_nil(action),
+         do: {tool.auth, tool.parent_auth}
+
+    defp tool_authorization(%{public: true}, _action, _module), do: {nil, nil}
+
+    defp tool_authorization(tool, action, module) do
+      server_handler =
+        module
+        |> Ectomancer.fetch_global_auth()
+        |> Authorization.parse_server_config()
+        |> Authorization.handler_for(action)
+
+      # From the broadest level to the most specific one
+      case Enum.reject([server_handler, tool.parent_auth, tool.auth], &is_nil/1) do
+        [] -> {nil, nil}
+        [handler] -> {handler, nil}
+        [parent, handler] -> {handler, parent}
+        [_, _, handler] -> {handler, [server_handler, tool.parent_auth]}
+      end
+    end
+
+    defp parse_tool_block(block, env) do
       items =
         case block do
           {:__block__, _, inner_items} -> flatten_block_items(inner_items)
           single -> [single]
         end
 
-      Enum.reduce(
-        items,
-        {"", [], nil, nil, quote(do: fn _, _ -> {:ok, nil} end)},
-        fn item, {desc, params, auth_handler, parent_auth, handler} ->
-          case item do
-            {:description, _, [text]} ->
-              {text, params, auth_handler, parent_auth, handler}
+      tool = %{
+        description: "",
+        params: [],
+        auth: nil,
+        parent_auth: nil,
+        public: false,
+        generated_action: nil,
+        handler: quote(do: fn _, _ -> {:ok, nil} end)
+      }
 
-            {:param, _, [name, type | rest]} ->
-              opts = extract_opts(rest)
-              {desc, [{name, type, opts} | params], auth_handler, parent_auth, handler}
+      Enum.reduce(items, tool, &parse_tool_item(&1, &2, env))
+    end
 
-            {:authorize, _, [handler, [parent_auth: parent]]} ->
-              auth_handler = Authorization.parse_handler(handler)
-              parent_auth = Authorization.parse_handler(parent)
-              {desc, params, auth_handler, parent_auth, handler}
+    defp parse_tool_item(item, tool, env) do
+      case item do
+        {:description, _, [text]} ->
+          %{tool | description: text}
 
-            {:authorize, _, [handler]} ->
-              auth_handler = Authorization.parse_handler(handler)
-              {desc, params, auth_handler, parent_auth, handler}
+        {:param, _, [name, type | rest]} ->
+          %{tool | params: [{name, type, extract_opts(rest)} | tool.params]}
 
-            {:handle, _, [handler_block]} ->
-              {desc, params, auth_handler, parent_auth, handler_block}
+        {:authorize, _, [handler, [parent_auth: parent]]} ->
+          %{tool | auth: parse_auth(handler, env), parent_auth: parse_auth(parent, env)}
 
-            _ ->
-              {desc, params, auth_handler, parent_auth, handler}
-          end
-        end
-      )
+        {:authorize, _, [handler]} ->
+          public = Authorization.explicitly_public_opt_out?(handler, nil)
+          %{tool | auth: parse_auth(handler, env), public: public}
+
+        {:handle, _, [handler]} ->
+          %{tool | handler: handler}
+
+        {:__generated_tool__, _, [action]} ->
+          %{tool | generated_action: action}
+
+        other ->
+          Authorization.reject_authorize!(
+            other,
+            "Invalid authorization in a tool: #{Macro.to_string(other)}. " <>
+              "Write `authorize` with one argument, directly inside the tool block"
+          )
+
+          tool
+      end
+    end
+
+    defp parse_auth(handler, env) do
+      handler |> Authorization.expand_aliases(env) |> Authorization.parse_handler()
     end
 
     @doc false
@@ -407,34 +467,34 @@ if Code.ensure_loaded?(Ecto) do
       end
     end
 
+    @action_words %{
+      "batch_create" => :batch_create,
+      "batch_update" => :batch_update,
+      "batch_destroy" => :batch_destroy,
+      "list" => :list,
+      "index" => :list,
+      "all" => :list,
+      "get" => :get,
+      "find" => :get,
+      "show" => :get,
+      "create" => :create,
+      "new" => :create,
+      "add" => :create,
+      "update" => :update,
+      "edit" => :update,
+      "modify" => :update,
+      "destroy" => :destroy,
+      "delete" => :destroy,
+      "remove" => :destroy
+    }
+
+    # `delete_user` is :destroy, but `getaway` is not :get
     defp tool_action_from_name(tool_name) do
       name = String.downcase(tool_name)
 
-      prefixes = %{
-        "list" => :list,
-        "index" => :list,
-        "all" => :list,
-        "get" => :get,
-        "find" => :get,
-        "show" => :get,
-        "create" => :create,
-        "new" => :create,
-        "add" => :create,
-        "update" => :update,
-        "edit" => :update,
-        "modify" => :update,
-        "destroy" => :destroy,
-        "delete" => :destroy,
-        "remove" => :destroy
-      }
-
-      cond do
-        Map.has_key?(prefixes, name) -> Map.get(prefixes, name)
-        String.starts_with?(name, "batch_create") -> :batch_create
-        String.starts_with?(name, "batch_update") -> :batch_update
-        String.starts_with?(name, "batch_destroy") -> :batch_destroy
-        true -> :execute
-      end
+      Enum.find_value(@action_words, :execute, fn {word, action} ->
+        if name == word or String.starts_with?(name, word <> "_"), do: action
+      end)
     end
 
     @doc """

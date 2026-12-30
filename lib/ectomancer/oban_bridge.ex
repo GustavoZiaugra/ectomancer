@@ -61,11 +61,19 @@ if Code.ensure_loaded?(Oban) do
 
         # Explicit public opt-in (all tools, including retry/cancel)
         expose_oban_jobs(authorize: :none)
+
+    The rules are named `list_queues`, `get_queue_depth`, `list_stuck_jobs`,
+    `retry_job` and `cancel_job`. Authorization functions and policy modules receive
+    the same names as the action.
     """
 
     alias Ectomancer.ObanBridge.Queries
 
     @mutating_oban_actions [:retry_job, :cancel_job]
+    @oban_actions [:list_queues, :get_queue_depth, :list_stuck_jobs | @mutating_oban_actions]
+
+    @doc false
+    def actions, do: @oban_actions
 
     @doc """
     Exposes Oban job management tools.
@@ -94,6 +102,7 @@ if Code.ensure_loaded?(Oban) do
     """
     defmacro expose_oban_jobs(opts \\ []) do
       if Code.ensure_loaded?(Oban) do
+        opts = Ectomancer.Authorization.expand_option(opts, __CALLER__)
         namespace = Keyword.get(opts, :namespace)
         global_auth_raw = Ectomancer.fetch_global_auth(__CALLER__.module)
 
@@ -139,43 +148,27 @@ if Code.ensure_loaded?(Oban) do
       end
     end
 
-    defp build_oban_auth_config(nil, global_raw) do
-      %{handler: Ectomancer.Authorization.parse_handler_for_global(global_raw), actions: %{}}
+    # The handler for each action, or nil for none
+    defp build_oban_auth_config(authorize, global_raw) do
+      server = Ectomancer.Authorization.parse_server_config(global_raw)
+      own = Ectomancer.Authorization.parse_authorization_config(authorize, @oban_actions)
+
+      Map.new(@oban_actions, fn action ->
+        config = if own_rule?(authorize, own, action), do: own, else: server
+        {action, Ectomancer.Authorization.handler_for(config, action)}
+      end)
     end
 
-    defp build_oban_auth_config(authorize, global_raw) when is_list(authorize) do
-      config = Ectomancer.Authorization.parse_authorization_config(authorize)
+    # The option replaces the server-level policy, except for actions that a
+    # list of rules says nothing about.
+    defp own_rule?(nil, _own, _action), do: false
 
-      actions =
-        Map.new(config.actions, fn {action, handler} ->
-          resolved =
-            case handler do
-              :none -> nil
-              :public -> nil
-              other -> Ectomancer.Authorization.parse_handler_for_global(other)
-            end
+    defp own_rule?(rules, own, action) when is_list(rules),
+      do: not is_nil(own.global) or not is_nil(own.actions[action])
 
-          {action, resolved}
-        end)
+    defp own_rule?(_authorize, _own, _action), do: true
 
-      %{
-        # Falls back to global auth (from use Ectomancer) if :all/:global not set in keyword list
-        handler: config.global || Ectomancer.Authorization.parse_handler_for_global(global_raw),
-        actions: actions
-      }
-    end
-
-    defp build_oban_auth_config(authorize, _global_raw) do
-      %{handler: Ectomancer.Authorization.parse_handler_for_global(authorize), actions: %{}}
-    end
-
-    defp resolve_oban_handler(action, %{handler: global, actions: actions}) do
-      if Map.has_key?(actions, action) do
-        Map.get(actions, action)
-      else
-        global
-      end
-    end
+    defp resolve_oban_handler(action, auth_config), do: Map.fetch!(auth_config, action)
 
     defp generate_oban_tools(namespace, auth_config) do
       tools = [
@@ -220,6 +213,7 @@ if Code.ensure_loaded?(Oban) do
         tool unquote(tool_name) do
           description("List all Oban queues with job statistics")
           unquote(oban_authorize_call(auth_handler))
+          __generated_tool__(:list_queues)
 
           handle(fn _params, _actor ->
             Queries.list_queues()
@@ -236,6 +230,7 @@ if Code.ensure_loaded?(Oban) do
           description("Get job count for a specific Oban queue")
           param(:queue_name, :string, required: true)
           unquote(oban_authorize_call(auth_handler))
+          __generated_tool__(:get_queue_depth)
 
           handle(fn params, _actor ->
             queue_name = params["queue_name"] || params[:queue_name]
@@ -256,6 +251,7 @@ if Code.ensure_loaded?(Oban) do
           param(:min_age_minutes, :integer)
           param(:limit, :integer)
           unquote(oban_authorize_call(auth_handler))
+          __generated_tool__(:list_stuck_jobs)
 
           handle(fn params, _actor ->
             filters =
@@ -282,6 +278,7 @@ if Code.ensure_loaded?(Oban) do
           description("Retry a failed or discarded Oban job by ID")
           param(:job_id, :integer, required: true)
           unquote(oban_authorize_call(auth_handler))
+          __generated_tool__(:retry_job)
 
           handle(fn params, _actor ->
             job_id = params["job_id"] || params[:job_id]
@@ -299,6 +296,7 @@ if Code.ensure_loaded?(Oban) do
           description("Cancel or delete an Oban job by ID")
           param(:job_id, :integer, required: true)
           unquote(oban_authorize_call(auth_handler))
+          __generated_tool__(:cancel_job)
 
           handle(fn params, _actor ->
             job_id = params["job_id"] || params[:job_id]
@@ -344,6 +342,9 @@ if Code.ensure_loaded?(Oban) do
 else
   defmodule Ectomancer.ObanBridge do
     @moduledoc false
+
+    @doc false
+    def actions, do: [:list_queues, :get_queue_depth, :list_stuck_jobs, :retry_job, :cancel_job]
 
     defmacro expose_oban_jobs(_opts \\ []) do
       quote do

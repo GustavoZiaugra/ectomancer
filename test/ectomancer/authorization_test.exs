@@ -103,6 +103,54 @@ defmodule Ectomancer.AuthorizationTest do
                )
     end
 
+    test "enforces every level for each combination of results" do
+      scope = fn name -> fn _, _ -> {:ok, :scoped, &(&1 ++ [name])} end end
+      allow = fn _, _ -> true end
+      deny = fn _, _ -> {:error, "no"} end
+
+      check = fn parent, child ->
+        case Authorization.check(nil, :list, handler: child, parent_auth: [handler: parent]) do
+          {:ok, :scoped, scope} -> {:scoped, scope.([])}
+          result -> result
+        end
+      end
+
+      assert check.(allow, allow) == :ok
+      assert check.(allow, scope.(:child)) == {:scoped, [:child]}
+      assert check.(allow, deny) == {:error, "no"}
+
+      assert check.(scope.(:parent), nil) == {:scoped, [:parent]}
+      assert check.(scope.(:parent), allow) == {:scoped, [:parent]}
+      assert check.(scope.(:parent), scope.(:child)) == {:scoped, [:parent, :child]}
+      assert check.(scope.(:parent), deny) == {:error, "no"}
+
+      assert check.(deny, allow) == {:error, "no"}
+      assert check.(deny, scope.(:child)) == {:error, "no"}
+      assert check.(deny, deny) == {:error, "no"}
+    end
+
+    test "enforces more than two levels" do
+      levels = [handler: fn _, _ -> true end, parent_auth: [handler: fn _, _ -> false end]]
+
+      assert {:error, _} =
+               Authorization.check(nil, :list, handler: fn _, _ -> true end, parent_auth: levels)
+    end
+
+    test "a policy module only allows with :ok or a scope" do
+      defmodule AnyResultPolicy do
+        def authorize(actor, _action), do: actor.result
+      end
+
+      check = &Authorization.check(%{result: &1}, :list, handler: AnyResultPolicy)
+
+      assert check.(:ok) == :ok
+      assert {:ok, :scoped, _} = check.({:ok, :scoped, & &1})
+
+      for result <- [true, false, nil, {:ok, false}, {:ok, :scoped, :no_function}, :other] do
+        assert {:error, _} = check.(result)
+      end
+    end
+
     test "returns :ok when parent authorization passes and no child" do
       parent_handler = fn actor, _action -> actor.role == :admin end
 

@@ -317,6 +317,9 @@ config :ectomancer,
   end
 ```
 
+When `actor_from` returns `{:error, reason}`, HTTP requests get a 401 and WebSocket
+connections are refused with a 403.
+
 ### Multiple Transports
 
 One transport is supported per server module. `anubis_mcp` registers process
@@ -365,9 +368,19 @@ Three strategies, choose what fits:
 | **Policy module** | `authorize with: MyApp.Policies.UserPolicy` | Complex logic, reusable |
 | **None** | `authorize :none` | Public endpoints |
 
+An authorization option that Ectomancer does not understand, such as a misspelled
+key, raises at compile time.
+
+Functions and policy modules receive the actor and the action. For `expose` this is
+the exposed action (`:list`, `:get`, `:create`, `:destroy`, ...), for `expose_routes`
+it follows the HTTP method (`:get`, `:create`, `:update`, `:destroy`), and for Oban
+tools it is the name of the rule (`:list_queues`, `:cancel_job`, ...). For custom tools
+it comes from the first word of the name: `delete_report` is `:destroy`, and a name
+without a known word is `:execute`. See `Ectomancer.Authorization` for the full list.
+
 ### Global authorization
 
-Set a policy for the entire server — it cascades to all schemas, custom tools, and route introspection tools:
+Set a policy for all tools of a server — it cascades to all schemas, custom tools, route introspection tools, and Oban tools:
 
 ```elixir
 use Ectomancer,
@@ -383,7 +396,19 @@ use Ectomancer,
   authorize: MyApp.Policies.GlobalPolicy
 ```
 
-Per-schema `authorize` overrides the global policy for that schema. Action-specific rules override further. Both must pass when both are set (cascading).
+A schema or custom tool with its own `authorize` must pass both (cascading). When both
+return a scope, both scopes are applied. Within a schema, an action-specific rule
+replaces the schema's `all:` rule. `authorize: :none` on a schema and `authorize :none`
+in a custom tool opt out of the global policy. An `authorize:` option on `expose_routes`
+or `expose_oban_jobs` replaces the global policy.
+
+> The global policy does **not** cover custom resources and prompts. Give each
+> `resource` its own `authorize`. Prompts have no authorization.
+
+> When a policy returns a scope (`{:ok, :scoped, fun}`), the generated CRUD tools apply
+> it. Custom tools have to do it themselves: write the handler with three arguments,
+> `handle fn params, actor, scope -> ... end`, and pass your query to `scope`, which is
+> `nil` when there is none.
 
 ### Per-schema and per-action rules
 
@@ -395,10 +420,13 @@ expose MyApp.Accounts.User,
   authorize: [
     list: :none,
     get: fn actor, _ -> actor != nil end,
-    create: :admin_only,
+    create: [with: MyApp.Policies.AdminPolicy],
     update: MyApp.Policies.UserPolicy
   ]
 ```
+
+Use `all:` for the actions without a rule of their own. Without `all:` and without a
+global policy, `list` and `get` are public unless they have a rule.
 
 Oban tools support the same per-action patterns:
 
@@ -514,6 +542,11 @@ config :ectomancer, :rate_limits,
   global: [max_requests: 100, time_window_ms: 60_000],
   per_tool: [search_users: [max_requests: 10, time_window_ms: 60_000]]
 ```
+
+Add `per_actor: true` to a limit to count each actor separately. `use Ectomancer,
+rate_limit: [max_requests: 100, time_window_ms: 60_000]` limits one server. A tool call
+must be within every configured limit. Otherwise it gets the error code `-32029`.
+Limits are counted in memory, per node. See `Ectomancer.RateLimiter`.
 
 ### Telemetry
 

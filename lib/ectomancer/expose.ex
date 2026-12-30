@@ -30,7 +30,8 @@ if Code.ensure_loaded?(Ecto) do
       * `:namespace` - Prefix tools with namespace (e.g., `:accounts` → `accounts_list_users`)
       * `:as` - Alternative name for the resource (e.g., `:admin_users` → `list_admin_users`)
       * `:readonly` - Enable read-only mode (disables `:create`, `:update`, `:destroy`)
-      * `:authorize` - Authorization configuration (function, policy module, or action-specific rules)
+      * `:authorize` - Authorization configuration (function, policy module, or
+        action-specific rules). Options that cannot be understood raise at compile time
       * `:preload` - Ecto associations to eager-load on `:list` and `:get` results
       * `:scope` - Function `fn query, actor -> query end` applied to every generated
         CRUD query for row-level scoping (e.g. multi-tenant isolation). The actor is
@@ -142,6 +143,9 @@ if Code.ensure_loaded?(Ecto) do
             create: fn actor, _action -> actor.role == :admin end
           ]
 
+    In a list of rules, `all:` sets the rule for the actions that have none. Without
+    it, `:list` and `:get` are public unless they have a rule or the server has a policy.
+
     ### `scope:` and `authorize:` functions are copied into generated modules
 
     Functions passed to `scope:` and `authorize:` are spliced as AST into each
@@ -183,6 +187,9 @@ if Code.ensure_loaded?(Ecto) do
       batch_destroy: %{prefix: "batch_destroy", description_template: "Batch delete %{resource}s"},
       upsert: %{prefix: "upsert", description_template: "Create or update a %{resource} (upsert)"}
     }
+
+    @doc false
+    def actions, do: Map.keys(@action_configs)
 
     @doc """
     Exposes an Ecto schema as MCP tools.
@@ -234,6 +241,7 @@ if Code.ensure_loaded?(Ecto) do
     defmacro expose(schema_module, opts \\ []) do
       schema = Macro.expand(schema_module, __CALLER__)
       validate_schema_compiled!(schema)
+      opts = Authorization.expand_option(opts, __CALLER__)
 
       config = build_expose_config(schema, opts, Ectomancer.fetch_global_auth(__CALLER__.module))
 
@@ -267,8 +275,10 @@ if Code.ensure_loaded?(Ecto) do
     defp build_expose_config(schema, opts, global_auth_raw) do
       introspection = SchemaIntrospection.analyze(schema)
 
-      auth_config = Authorization.parse_authorization_config(Keyword.get(opts, :authorize))
-      parent_authorization = Authorization.parse_authorization_config(global_auth_raw)
+      auth_config =
+        Authorization.parse_authorization_config(Keyword.get(opts, :authorize), actions())
+
+      parent_authorization = Authorization.parse_server_config(global_auth_raw)
       readonly = Keyword.get(opts, :readonly, false)
 
       base_actions = Keyword.get(opts, :actions, [:list, :get])
@@ -662,6 +672,7 @@ if Code.ensure_loaded?(Ecto) do
           description(unquote(description))
           unquote(params)
           unquote(auth_block)
+          __generated_tool__(unquote(action))
           handle(unquote(handler))
         end
       end
@@ -824,6 +835,11 @@ if Code.ensure_loaded?(Ecto) do
 else
   defmodule Ectomancer.Expose do
     @moduledoc false
+
+    @doc false
+    def actions do
+      ~w(list get create update destroy restore upsert batch_create batch_update batch_destroy)a
+    end
 
     defmacro expose(_schema_module, _opts \\ []) do
       quote do

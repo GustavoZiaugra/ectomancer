@@ -59,7 +59,10 @@ defmodule Ectomancer.Resource do
   - `description/1` - Human-readable description of the resource
   - `uri/1` - Resource URI (static: `"docs://readme"` or templated: `"docs://{path}"`)
   - `mime_type/1` - MIME type of the content (default: `"text/plain"`)
-  - `authorize/1` - Optional authorization handler
+  - `authorize/1` - Optional authorization handler: a function,
+    `with: MyApp.Policies.MyPolicy`, or `:none`. It receives the action `:read`. The policy
+    from `use Ectomancer, authorize: ...` does not apply to resources. A policy that
+    returns a scope is refused, because a resource cannot apply it
   - `read/1` - Handler function `fn params, actor -> {:ok, content} | {:error, reason} end`
 
   ## URI Templates
@@ -74,7 +77,9 @@ defmodule Ectomancer.Resource do
 
   - `{:ok, content}` - Content is a string (will be served with the configured mime_type)
   - `{:error, reason}` - Reason can be `:not_found` (will return proper MCP error) or
-    a custom string (returned as generic error)
+    a custom string (sent to the client in the error message)
+
+  When the handler raises, the client receives a generic error and the exception is logged.
   """
 
   alias Ectomancer.Authorization
@@ -98,7 +103,7 @@ defmodule Ectomancer.Resource do
     resource_name_str = to_string(name)
 
     {description, uri_str, mime_type_str, auth_handler, read_handler_ast} =
-      parse_resource_block(block)
+      parse_resource_block(block, __CALLER__)
 
     is_template = String.contains?(uri_str, "{")
     action = :read
@@ -143,6 +148,8 @@ defmodule Ectomancer.Resource do
         @resource_name unquote(resource_name)
         @action unquote(action)
 
+        require Logger
+
         def name, do: @resource_name
         def description, do: @moduledoc
         def __mcp_component_type__, do: :resource
@@ -180,9 +187,9 @@ defmodule Ectomancer.Resource do
 
               defp check_authorization(actor, action) do
                 case Ectomancer.Authorization.check(actor, action, handler: unquote(auth_handler)) do
-                  {:ok, _result} -> :ok
-                  {:error, reason} -> {:error, reason}
                   :ok -> :ok
+                  {:error, reason} -> {:error, reason}
+                  {:ok, :scoped, _scope} -> {:error, "Resources cannot apply a scope"}
                 end
               end
             end
@@ -248,10 +255,15 @@ defmodule Ectomancer.Resource do
           end
         rescue
           e ->
+            Logger.error(
+              "Ectomancer resource #{@resource_name} crashed: " <>
+                Exception.format(:error, e, __STACKTRACE__)
+            )
+
             error = %Anubis.MCP.Error{
               code: -32_603,
-              message: "Resource read error: #{Exception.message(e)}",
-              data: %{error: inspect(e), stacktrace: Exception.format_stacktrace(__STACKTRACE__)}
+              message: "Resource read failed",
+              data: %{}
             }
 
             {:error, error, frame}
@@ -260,7 +272,7 @@ defmodule Ectomancer.Resource do
     end
   end
 
-  defp parse_resource_block(block) do
+  defp parse_resource_block(block, env) do
     # The block may contain nested __block__ structures
     items =
       case block do
@@ -284,13 +296,21 @@ defmodule Ectomancer.Resource do
             {desc, uri, text, auth_handler, handler}
 
           {:authorize, _, [handler_ast]} ->
-            auth = Authorization.parse_handler(handler_ast)
+            auth =
+              handler_ast |> Authorization.expand_aliases(env) |> Authorization.parse_handler()
+
             {desc, uri, mime, auth, handler}
 
           {:read, _, [handler_block]} ->
             {desc, uri, mime, auth_handler, handler_block}
 
-          _ ->
+          other ->
+            Authorization.reject_authorize!(
+              other,
+              "Invalid authorization in a resource: #{Macro.to_string(other)}. " <>
+                "Write `authorize` with one argument, directly inside the resource block"
+            )
+
             {desc, uri, mime, auth_handler, handler}
         end
       end
