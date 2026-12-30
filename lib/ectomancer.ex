@@ -258,6 +258,13 @@ defmodule Ectomancer do
       @before_compile Ectomancer
       @after_compile Ectomancer
 
+      @ectomancer_rate_limit Ectomancer.RateLimiter.parse_limit!(
+                               unquote(Keyword.get(opts, :rate_limit))
+                             )
+
+      @doc false
+      def __ectomancer_rate_limit__, do: @ectomancer_rate_limit
+
       import Ectomancer.Tool, only: [tool: 2, authorize: 1]
       import Ectomancer.Resource, only: [resource: 2]
       import Ectomancer.Prompt, only: [prompt: 2]
