@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- `param :name, :decimal` in a custom tool also accepts numbers, and its input schema says
+  `"number"` instead of `"string"`. The handler still gets a string. Text that is not a
+  number is refused.
+- The metadata of an exposed schema leaves out associations that `only:` or `except:`
+  hide.
+- `upsert` tools answer `{"record": {...}, "status": "inserted"}`, or `"updated"`.
+  `Ectomancer.Repo.upsert/3` still returns a tuple.
+
 ### Fixed
 
 - **Resources can be read.** `resources/read` failed with `Tool execution crashed` for
@@ -36,14 +46,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   transport that 3.0 removed. It now speaks Streamable HTTP, can send a bearer token, and
   no longer inserts text from the server into the page as HTML. The README shows how to
   serve it from your app, which browsers require.
-
-### Changed
-
-- `param :name, :decimal` in a custom tool also accepts numbers, and its input schema says
-  `"number"` instead of `"string"`. The handler still gets a string. Text that is not a
-  number is refused.
-- The metadata of an exposed schema leaves out associations that `only:` or `except:`
-  hide.
+- `upsert` tools return their result. They wrote the record and then answered
+  `Tool execution failed`.
+- `destroy` and `batch_destroy` work with a soft-delete field of type `:utc_datetime`,
+  `:utc_datetime_usec` or `:naive_datetime_usec`. Only `:naive_datetime` did.
+- `_contains` and `_icontains` filters find text with `%`, `_` or `\` on SQLite.
+  `_icontains` also finds uppercase letters outside of ASCII there.
+- A value that is not valid UTF-8, such as an image in a `:binary` field, is returned as
+  Base64. One such row made the whole call fail.
+- Validation errors on `Ecto.Enum` and array fields and errors from
+  `unsafe_validate_unique` name the field. They were `Tool execution failed`, or
+  `internal_error` in a batch.
 
 ### Documentation
 

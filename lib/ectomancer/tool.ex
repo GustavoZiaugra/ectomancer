@@ -718,10 +718,20 @@ if Code.ensure_loaded?(Ecto) do
     @spec map_changeset_errors(Ecto.Changeset.t()) :: %{atom() => [String.t()]}
     def map_changeset_errors(%Ecto.Changeset{} = changeset) do
       Ecto.Changeset.traverse_errors(changeset, fn {msg, opts} ->
-        Enum.reduce(opts, msg, fn {key, value}, acc ->
-          String.replace(acc, "%{#{key}}", to_string(value))
+        Regex.replace(~r/%{(\w+)}/, msg, fn placeholder, name ->
+          case Enum.find(opts, fn {key, _value} -> to_string(key) == name end) do
+            {_key, value} -> error_value(value)
+            nil -> placeholder
+          end
         end)
       end)
+    end
+
+    # Options can be any term, such as the type of an `Ecto.Enum`.
+    defp error_value(value) do
+      if is_list(value) or is_nil(String.Chars.impl_for(value)),
+        do: inspect(value),
+        else: to_string(value)
     end
 
     @doc """

@@ -766,7 +766,8 @@ if Code.ensure_loaded?(Ecto) do
       params = Params.generate_params(action, config)
       auth_block = generate_authorization_block(action, config)
 
-      handler = action |> Handlers.select(config) |> Handlers.wrap_with_field_access(config)
+      handler =
+        action |> Handlers.select(config) |> Handlers.wrap_with_field_access(action, config)
 
       quote do
         tool unquote(tool_name) do

@@ -1,0 +1,492 @@
+defmodule Ectomancer.DataLayerTest do
+  @moduledoc """
+  What the generated tools write and return for the kinds of schemas that the
+  documentation supports. Calls go through Anubis' own `tools/call` dispatch.
+  """
+  use Ectomancer.DataCase
+
+  alias Anubis.Server.Frame
+  alias Anubis.Server.Handlers.Tools
+  alias Ecto.Adapters.SQL
+  alias Ectomancer.TestRepo
+
+  @moduletag capture_log: true
+
+  # `status` and `record` are also keys of an upsert result.
+  defmodule Product do
+    use Ecto.Schema
+
+    schema "dl_products" do
+      field(:sku, :string)
+      field(:name, :string)
+      field(:status, :string)
+      field(:record, :string)
+      field(:secret, :string)
+      field(:cost, :integer)
+    end
+  end
+
+  defmodule TrashUtc do
+    use Ecto.Schema
+
+    schema "dl_trash_utc" do
+      field(:name, :string)
+      field(:deleted_at, :utc_datetime)
+    end
+  end
+
+  defmodule TrashUtcUsec do
+    use Ecto.Schema
+
+    schema "dl_trash_utc_usec" do
+      field(:name, :string)
+      field(:deleted_at, :utc_datetime_usec)
+    end
+  end
+
+  defmodule TrashNaive do
+    use Ecto.Schema
+
+    schema "dl_trash_naive" do
+      field(:name, :string)
+      field(:deleted_at, :naive_datetime)
+    end
+  end
+
+  defmodule TrashNaiveUsec do
+    use Ecto.Schema
+
+    schema "dl_trash_naive_usec" do
+      field(:name, :string)
+      field(:archived_at, :naive_datetime_usec)
+    end
+  end
+
+  defmodule Person do
+    use Ecto.Schema
+
+    schema "dl_people" do
+      field(:name, :string)
+      field(:secret, :string)
+      has_many(:posts, Ectomancer.DataLayerTest.Post, foreign_key: :author_id)
+      has_many(:reviewed, Ectomancer.DataLayerTest.Post, foreign_key: :reviewer_id)
+      has_many(:comments, through: [:posts, :comments])
+      has_one(:profile, Ectomancer.DataLayerTest.Profile)
+      many_to_many(:groups, Ectomancer.DataLayerTest.Category, join_through: "dl_none")
+      belongs_to(:boss, __MODULE__)
+    end
+  end
+
+  defmodule Post do
+    use Ecto.Schema
+
+    schema "dl_posts" do
+      field(:title, :string)
+      field(:published_on, :date)
+      field(:approved, :boolean, default: false)
+      field(:secret, :string)
+      field(:salary, :integer)
+      belongs_to(:author, Person)
+      belongs_to(:reviewer, Person)
+      has_many(:comments, Ectomancer.DataLayerTest.Comment)
+      timestamps()
+    end
+
+    # Does not cast `approved`, and casts more than a client may choose.
+    def changeset(post, attrs) do
+      post
+      |> Ecto.Changeset.cast(attrs, [:id, :title, :published_on, :secret, :salary])
+      |> Ecto.Changeset.cast(attrs, [:author_id, :inserted_at])
+      |> Ecto.Changeset.validate_required([:title])
+    end
+  end
+
+  defmodule Comment do
+    use Ecto.Schema
+
+    schema "dl_comments" do
+      field(:body, :string)
+      belongs_to(:post, Post)
+    end
+  end
+
+  defmodule Profile do
+    use Ecto.Schema
+
+    schema "dl_profiles" do
+      field(:bio, :string)
+      field(:secret, :string)
+      belongs_to(:person, Person)
+    end
+  end
+
+  defmodule Category do
+    use Ecto.Schema
+
+    schema "dl_categories" do
+      field(:name, :string)
+      belongs_to(:parent, __MODULE__)
+      has_many(:children, __MODULE__, foreign_key: :parent_id)
+    end
+  end
+
+  defmodule Basket do
+    use Ecto.Schema
+
+    schema "dl_baskets" do
+      field(:amount, :float)
+      field(:nums, {:array, :integer})
+      field(:tags, {:array, :string})
+    end
+  end
+
+  defmodule Country do
+    use Ecto.Schema
+
+    @primary_key {:code, :string, autogenerate: false}
+    schema "dl_countries" do
+      field(:name, :string)
+      field(:email, :string)
+    end
+  end
+
+  # Like `Country`, with a changeset that casts the key.
+  defmodule Currency do
+    use Ecto.Schema
+
+    @primary_key {:code, :string, autogenerate: false}
+    schema "dl_currencies" do
+      field(:name, :string)
+      field(:email, :string)
+    end
+
+    def changeset(currency, attrs) do
+      currency
+      |> Ecto.Changeset.cast(attrs, [:code, :name, :email])
+      |> Ecto.Changeset.validate_required([:code])
+    end
+  end
+
+  defmodule Member do
+    use Ecto.Schema
+
+    @primary_key false
+    schema "dl_members" do
+      field(:org_id, :integer, primary_key: true)
+      field(:user_id, :integer, primary_key: true)
+      field(:role, :string)
+    end
+  end
+
+  # The key comes from the database.
+  defmodule Token do
+    use Ecto.Schema
+
+    @primary_key {:id, :binary_id, read_after_writes: true}
+    schema "dl_tokens" do
+      field(:name, :string)
+    end
+  end
+
+  defmodule Address do
+    use Ecto.Schema
+
+    embedded_schema do
+      field(:street, :string)
+      field(:secret, :string)
+      field(:salary, :integer)
+    end
+
+    def changeset(address, attrs) do
+      address
+      |> Ecto.Changeset.cast(attrs, [:street, :secret, :salary])
+      |> Ecto.Changeset.validate_length(:street, min: 3)
+    end
+  end
+
+  # `size` has no changeset/2 either.
+  defmodule PlainDoc do
+    use Ecto.Schema
+
+    schema "dl_plain_docs" do
+      field(:title, :string)
+
+      embeds_one :size, Size, on_replace: :update do
+        field(:width, :integer)
+        field(:secret, :string)
+        embeds_many(:marks, Address)
+      end
+
+      embeds_many(:addresses, Address, on_replace: :delete)
+    end
+  end
+
+  defmodule Doc do
+    use Ecto.Schema
+
+    schema "dl_docs" do
+      field(:title, :string)
+      field(:blob, :binary)
+      embeds_one(:address, Address, on_replace: :update)
+      embeds_many(:addresses, Address, on_replace: :delete)
+    end
+
+    def changeset(doc, attrs) do
+      doc
+      |> Ecto.Changeset.cast(attrs, [:title])
+      |> Ecto.Changeset.cast_embed(:address)
+      |> Ecto.Changeset.cast_embed(:addresses)
+    end
+  end
+
+  defmodule Val do
+    use Ecto.Schema
+
+    schema "dl_vals" do
+      field(:email, :string)
+      field(:status, Ecto.Enum, values: [:draft, :live])
+      field(:tags, {:array, :string})
+      field(:amount, :integer)
+    end
+
+    def changeset(val, attrs) do
+      val
+      |> Ecto.Changeset.cast(attrs, [:email, :status, :tags, :amount])
+      |> Ecto.Changeset.validate_number(:amount, less_than: 10)
+      |> Ecto.Changeset.unsafe_validate_unique([:email], TestRepo)
+    end
+  end
+
+  @moduletag schemas: [
+               Product,
+               TrashUtc,
+               TrashUtcUsec,
+               TrashNaive,
+               TrashNaiveUsec,
+               Person,
+               Post,
+               Comment,
+               Profile,
+               Category,
+               Basket,
+               Country,
+               Currency,
+               Token,
+               PlainDoc,
+               Doc,
+               Val
+             ]
+
+  defmodule UpsertMCP do
+    use Ectomancer, name: "upsert", version: "1.0.0"
+
+    expose(Product, actions: [:upsert], authorize: :none, conflict_target: :sku)
+
+    expose(Product,
+      as: :guarded,
+      actions: [:upsert],
+      authorize: :none,
+      conflict_target: :sku,
+      except: [:secret, :status],
+      field_authorize: fn _actor, field -> field != :cost end
+    )
+  end
+
+  defmodule TrashMCP do
+    use Ectomancer, name: "trash", version: "1.0.0"
+    expose(TrashUtc, actions: [:destroy, :batch_destroy], soft_delete: true, authorize: :none)
+    expose(TrashUtcUsec, actions: [:destroy, :batch_destroy], soft_delete: true, authorize: :none)
+    expose(TrashNaive, actions: [:destroy, :batch_destroy], soft_delete: true, authorize: :none)
+
+    expose(TrashNaiveUsec,
+      actions: [:destroy, :batch_destroy],
+      soft_delete: true,
+      authorize: :none
+    )
+  end
+
+  defmodule EmbedMCP do
+    use Ectomancer, name: "embeds", version: "1.0.0"
+
+    expose(PlainDoc, actions: [:create, :update, :batch_create], authorize: :none)
+
+    expose(Doc,
+      actions: [:list, :get, :create, :update, :upsert],
+      authorize: :none,
+      conflict_target: :title
+    )
+
+    expose(Doc,
+      as: :guarded,
+      actions: [:create, :update, :upsert],
+      authorize: :none,
+      conflict_target: :title,
+      except: [:secret],
+      field_authorize: fn _actor, field -> field != :salary end
+    )
+
+    expose(PlainDoc,
+      as: :guarded_plain,
+      actions: [:create, :update],
+      authorize: :none,
+      except: [:secret],
+      field_authorize: fn _actor, field -> field != :salary end
+    )
+  end
+
+  defmodule ValMCP do
+    use Ectomancer, name: "vals", version: "1.0.0"
+    expose(Val, actions: [:create, :batch_create], authorize: :none)
+  end
+
+  setup do
+    Application.put_env(:ectomancer, :repo, TestRepo)
+    on_exit(fn -> Application.delete_env(:ectomancer, :repo) end)
+
+    SQL.query!(TestRepo, """
+    CREATE TABLE dl_members (
+      org_id INTEGER, user_id INTEGER, role TEXT, PRIMARY KEY (org_id, user_id)
+    )
+    """)
+
+    :ok
+  end
+
+  defp call(server, tool, args) do
+    request = %{"params" => %{"name" => tool, "arguments" => args}}
+
+    case Tools.handle_call(request, Frame.new(%{ectomancer_actor: nil}), server) do
+      {:reply, %{"content" => [%{"text" => text}]}, _} -> {:ok, Jason.decode!(text)}
+      {:reply, %{content: [%{"text" => text}]}, _} -> {:ok, Jason.decode!(text)}
+      {:error, error, _} -> {:error, error}
+    end
+  end
+
+  describe "upsert" do
+    test "returns the record and whether it was inserted or updated" do
+      assert {:ok, %{"record" => record, "status" => "inserted"} = result} =
+               call(UpsertMCP, "upsert_product", %{"sku" => "a", "name" => "A", "status" => "new"})
+
+      assert map_size(result) == 2
+      assert %{"id" => 1, "sku" => "a", "name" => "A", "status" => "new"} = record
+
+      assert {:ok, %{"record" => %{"id" => 1, "name" => "A2"}, "status" => "updated"}} =
+               call(UpsertMCP, "upsert_product", %{"sku" => "a", "name" => "A2"})
+    end
+
+    test "leaves hidden fields out of the record, and keeps the status" do
+      TestRepo.insert!(%Product{sku: "a", secret: "S1", status: "new", cost: 5})
+
+      for {sku, status} <- [{"a", "updated"}, {"b", "inserted"}] do
+        assert {:ok, %{"record" => record, "status" => ^status}} =
+                 call(UpsertMCP, "upsert_guarded", %{"sku" => sku, "name" => "N", "record" => "R"})
+
+        assert %{"name" => "N", "record" => "R"} = record
+        assert Map.keys(record) -- ["id", "sku", "name", "record"] == []
+      end
+
+      assert {:error, %{code: -32_602}} =
+               call(UpsertMCP, "upsert_guarded", %{"sku" => "a", "cost" => 1})
+    end
+  end
+
+  describe "soft delete" do
+    for {name, schema, field} <- [
+          {"trash_utc", TrashUtc, :deleted_at},
+          {"trash_utc_usec", TrashUtcUsec, :deleted_at},
+          {"trash_naive", TrashNaive, :deleted_at},
+          {"trash_naive_usec", TrashNaiveUsec, :archived_at}
+        ] do
+      test "destroy and batch_destroy set the field of #{name}" do
+        for title <- ["a", "b"], do: TestRepo.insert!(struct(unquote(schema), name: title))
+
+        assert {:ok, _} = call(TrashMCP, "destroy_#{unquote(name)}", %{"id" => 1})
+
+        assert {:ok, %{"succeeded" => [_], "failed" => []}} =
+                 call(TrashMCP, "batch_destroy_#{Plurality.pluralize(unquote(name))}", %{
+                   "ids" => ["2"]
+                 })
+
+        rows = TestRepo.all(unquote(schema))
+        assert length(rows) == 2
+
+        for row <- rows do
+          deleted_at = row |> Map.fetch!(unquote(field)) |> to_string() |> String.slice(0, 10)
+          assert deleted_at == Date.to_string(Date.utc_today())
+        end
+      end
+    end
+  end
+
+  describe "validation errors" do
+    test "are reported for enum, array and unique errors" do
+      assert {:ok, _} = call(ValMCP, "create_val", %{"email" => "a@x"})
+
+      for {args, field, message} <- [
+            {%{"status" => "nope"}, "status", "is invalid"},
+            {%{"email" => "a@x"}, "email", "has already been taken"},
+            {%{"amount" => 11}, "amount", "must be less than 10"}
+          ] do
+        title = String.capitalize(field)
+        assert {:error, %{code: -32_602} = error} = call(ValMCP, "create_val", args)
+        assert [%{field: ^title, message: ^message}] = error.data.errors
+
+        assert {:ok, %{"failed" => [%{"errors" => errors}]}} =
+                 call(ValMCP, "batch_create_vals", %{"records" => [args]})
+
+        assert errors == %{field => [message]}
+      end
+
+      assert {:ok, %{"failed" => [%{"errors" => %{"tags" => ["is invalid"]}}]}} =
+               call(ValMCP, "batch_create_vals", %{"records" => [%{"tags" => [1]}]})
+    end
+
+    test "fill in the placeholders of the message only" do
+      changeset =
+        %Val{}
+        |> Ecto.Changeset.change()
+        |> Ecto.Changeset.add_error(:amount, "is %{a}, %{b}, %{c} and %{missing}",
+          a: Decimal.new("1.5"),
+          b: [:x],
+          c: {:y, 1},
+          d: {:unused}
+        )
+
+      assert Ectomancer.Tool.map_changeset_errors(changeset) ==
+               %{amount: ["is 1.5, [:x], {:y, 1} and %{missing}"]}
+    end
+  end
+
+  test "a binary that is not text is returned as Base64" do
+    TestRepo.insert!(%Doc{title: "text", blob: "plain"})
+    TestRepo.insert!(%Doc{title: "bin", blob: <<255, 1>>})
+
+    assert {:ok, [%{"blob" => "plain"}, %{"blob" => "/wE="}]} = call(EmbedMCP, "list_docs", %{})
+    assert {:ok, %{"blob" => "/wE="}} = call(EmbedMCP, "get_doc", %{"id" => 2})
+    assert Ectomancer.Output.encode!("text") == "text"
+  end
+
+  describe "contains and icontains" do
+    test "find text with characters that are special in LIKE" do
+      for title <- ["Bob_x 100%", ~S(C:\dir), "wow!", "Bobax 1000", "Éric", "éva"] do
+        TestRepo.insert!(%Doc{title: title})
+      end
+
+      for {text, title} <- [
+            {"b_x", "Bob_x 100%"},
+            {"100%", "Bob_x 100%"},
+            {~S(\d), ~S(C:\dir)},
+            {"w!", "wow!"}
+          ],
+          operator <- ["contains", "icontains"] do
+        assert {:ok, [%{"title" => ^title}]} =
+                 call(EmbedMCP, "list_docs", %{"title_#{operator}" => text})
+      end
+
+      for {text, title} <- [{"B_X", "Bob_x 100%"}, {"Éric", "Éric"}, {"ÉVA", "éva"}] do
+        assert {:ok, [%{"title" => ^title}]} =
+                 call(EmbedMCP, "list_docs", %{"title_icontains" => text})
+      end
+    end
+  end
+end

@@ -823,10 +823,13 @@ Generated tool `upsert_product` accepts all writable fields. If a record matchin
 
 **Return metadata** — the response indicates whether the record was inserted or updated:
 
+```json
+{"record": {"id": 1, "sku": "A-1", "name": "Lamp"}, "status": "inserted"}
+{"record": {"id": 1, "sku": "A-1", "name": "Desk lamp"}, "status": "updated"}
 ```
-{%MyApp.Products.Product{...}, :inserted}
-{%MyApp.Products.Product{...}, :updated}
-```
+
+`Ectomancer.Repo.upsert/3` returns `{:ok, {record, :inserted}}` or
+`{:ok, {record, :updated}}`.
 
 **Composite keys** — use a list for multi-field matching:
 
