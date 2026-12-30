@@ -89,6 +89,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   every custom resource and for the generated `ectomancer://schemas/{name}` resources.
 - The `ectomancer://schemas` resource, which lists the exposed schemas, is registered. It
   was generated but never appeared in `resources/list`.
+- The generated `ectomancer://schemas` resources follow the authorization of the server and
+  of each schema. An actor can read the metadata of the schemas whose tools it can use.
 - A custom `resource :schemas` is no longer replaced by that list.
 - The metadata of a schema only calls a field required when it is a primary key that the
   client has to choose. It said so about fields that cannot be written.

@@ -465,11 +465,14 @@ A global policy can have rules per action too. They apply to every tool with tha
 action: `authorize: [all: MyApp.Policies.GlobalPolicy, get: :public]` also makes `GET`
 routes and custom tools named `get_*` public.
 
-> The global policy does **not** cover resources and prompts. Give each custom
-> `resource` its own `authorize`. Prompts have no authorization. Every client that can
-> connect can read the resources at `ectomancer://schemas`, which describe the exposed
-> schemas: field names and types, associations and actions, but no rows. `expose` with
-> `resource: false` leaves a schema out.
+> The global policy does **not** cover custom resources and prompts. Give each custom
+> `resource` its own `authorize`. Prompts have no authorization.
+
+> The resources at `ectomancer://schemas` describe the exposed schemas: field names and
+> types, associations and actions, but no rows. A client can read the ones of the
+> schemas whose tools it can use, that is, when the policies allow at least one action.
+> The names of all tools and resources, and the parameters of the tools, are listed for
+> every client that can connect. `expose` with `resource: false` leaves a schema out.
 
 > When a policy returns a scope (`{:ok, :scoped, fun}`), the generated CRUD tools apply
 > it. Custom tools have to do it themselves: write the handler with three arguments,

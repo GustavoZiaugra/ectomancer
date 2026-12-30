@@ -38,6 +38,10 @@ defmodule Ectomancer.Authorization do
   `authorize: :none` on a schema and `authorize :none` in a custom tool opt out of
   the global level. Custom resources and prompts do not inherit the global level.
 
+  The generated resources that describe the exposed schemas follow the rules of their
+  tools: an actor can read the metadata of a schema when it may use at least one of its
+  tools. A scope does not matter there, because metadata has no rows.
+
   ## Actions
 
   Authorization functions and policy modules receive the action as an atom:
@@ -56,6 +60,8 @@ defmodule Ectomancer.Authorization do
   key, raises `ArgumentError` at compile time. So do two rules for the same thing, such
   as two `authorize` in one tool.
   """
+
+  require Logger
 
   # Keys of a rule list that apply to every action
   @default_keys [:all, :global, :with]
@@ -95,29 +101,71 @@ defmodule Ectomancer.Authorization do
   @spec check(any(), atom(), keyword()) ::
           :ok | {:error, String.t()} | {:ok, :scoped, (term() -> term())}
   def check(actor, action, opts) do
-    case check_parent(Keyword.get(opts, :parent_auth), actor, action) do
-      {:error, reason} ->
+    case evaluate(actor, action, opts) do
+      {:denied, handler, reason} ->
+        Ectomancer.Telemetry.auth_denied(actor, action, handler)
         {:error, reason}
+
+      allowed ->
+        allowed
+    end
+  end
+
+  @doc false
+  # Whether an actor passes at least one of the checks, given as `{actions, opts}` with
+  # the options of `check/3`. This only looks, so it reports no denials. A policy that
+  # raises, as many do without an actor, does not allow the action.
+  def any_allowed?(actor, checks, subject) do
+    checks = for {actions, opts} <- checks, action <- actions, do: {action, opts}
+
+    result =
+      Enum.reduce_while(checks, :denied, fn {action, opts}, result ->
+        case try_evaluate(actor, action, opts) do
+          {:denied, _handler, _reason} -> {:cont, result}
+          {:raised, message} -> {:cont, {:raised, action, message}}
+          _allowed -> {:halt, :allowed}
+        end
+      end)
+
+    with {:raised, action, message} <- result do
+      Logger.warning(
+        "The authorization of #{inspect(action)} raised, so #{subject} was refused: #{message}"
+      )
+    end
+
+    result == :allowed
+  end
+
+  defp try_evaluate(actor, action, opts) do
+    evaluate(actor, action, opts)
+  catch
+    kind, reason -> {:raised, Exception.format_banner(kind, reason, __STACKTRACE__)}
+  end
+
+  defp evaluate(actor, action, opts) do
+    case check_parent(Keyword.get(opts, :parent_auth), actor, action) do
+      {:denied, _handler, _reason} = denied ->
+        denied
 
       parent ->
         opts
         |> Keyword.get(:handler)
         |> do_check(actor, action)
         |> combine(parent)
-        |> refuse_scope(actor, action, opts)
+        |> refuse_scope(opts)
     end
   end
 
-  defp refuse_scope({:ok, :scoped, _scope} = result, actor, action, opts) do
+  defp refuse_scope({:ok, :scoped, _scope} = result, opts) do
     if Keyword.get(opts, :scopes, true) do
       result
     else
       reason = "the policy limits access to certain rows, which cannot be applied here"
-      deny(actor, action, opts[:handler] || opts[:parent_auth], reason)
+      {:denied, opts[:handler] || opts[:parent_auth], reason}
     end
   end
 
-  defp refuse_scope(result, _actor, _action, _opts), do: result
+  defp refuse_scope(result, _opts), do: result
 
   @doc """
   Checks if authorization is configured.
@@ -135,11 +183,11 @@ defmodule Ectomancer.Authorization do
   defp check_parent([], _actor, _action), do: :ok
 
   defp check_parent(parent_auth, actor, action) when is_list(parent_auth) do
-    check(actor, action, parent_auth)
+    evaluate(actor, action, parent_auth)
   end
 
   # Both levels passed, or the child failed
-  defp combine({:error, reason}, _parent), do: {:error, reason}
+  defp combine({:denied, _handler, _reason} = denied, _parent), do: denied
   defp combine(:ok, parent), do: parent
   defp combine(child, :ok), do: child
 
@@ -155,48 +203,43 @@ defmodule Ectomancer.Authorization do
       true -> :ok
       {:ok, true} -> :ok
       # Only policy modules allow with :ok, which many calls return by accident
-      :ok -> deny(actor, action, handler, "Authorization check failed")
-      result -> to_result(result, handler, actor, action)
+      :ok -> {:denied, handler, "Authorization check failed"}
+      result -> to_result(result, handler, action)
     end
   end
 
   defp do_check(module, actor, action) when is_atom(module) do
     if Code.ensure_loaded?(module) do
-      module |> call_policy_module(actor, action) |> to_result(module, actor, action)
+      module |> call_policy_module(actor, action) |> to_result(module, action)
     else
-      deny(actor, action, module, "Policy module #{inspect(module)} not found")
+      {:denied, module, "Policy module #{inspect(module)} not found"}
     end
   end
 
   defp do_check({module, opts}, actor, action) when is_atom(module) do
     if Code.ensure_loaded?(module) do
-      module |> call_policy_module(actor, action, opts) |> to_result(module, actor, action)
+      module |> call_policy_module(actor, action, opts) |> to_result(module, action)
     else
-      deny(actor, action, module, "Policy module #{inspect(module)} not found")
+      {:denied, module, "Policy module #{inspect(module)} not found"}
     end
   end
 
-  defp do_check(handler, actor, action) do
-    deny(
-      actor,
-      action,
-      handler,
-      "Invalid authorization handler for #{action}: #{inspect(handler)}"
-    )
+  defp do_check(handler, _actor, action) do
+    {:denied, handler, "Invalid authorization handler for #{action}: #{inspect(handler)}"}
   end
 
   # Anything but an explicit success is a denial
-  defp to_result(result, handler, actor, action) do
+  defp to_result(result, handler, action) do
     case result do
       :ok -> :ok
       {:ok, :scoped, scope} when is_function(scope, 1) -> {:ok, :scoped, scope}
       # Callers put the reason in a message
-      {:error, reason} when is_binary(reason) -> deny(actor, action, handler, reason)
-      {:error, reason} when is_atom(reason) -> deny(actor, action, handler, reason)
-      {:error, _} -> deny(actor, action, handler, "Unauthorized access to #{action}")
-      false -> deny(actor, action, handler, "Unauthorized access to #{action}")
-      {:ok, false} -> deny(actor, action, handler, "Unauthorized access to #{action}")
-      _ -> deny(actor, action, handler, "Authorization check failed")
+      {:error, reason} when is_binary(reason) -> {:denied, handler, reason}
+      {:error, reason} when is_atom(reason) -> {:denied, handler, reason}
+      {:error, _} -> {:denied, handler, "Unauthorized access to #{action}"}
+      false -> {:denied, handler, "Unauthorized access to #{action}"}
+      {:ok, false} -> {:denied, handler, "Unauthorized access to #{action}"}
+      _ -> {:denied, handler, "Authorization check failed"}
     end
   end
 
@@ -211,11 +254,6 @@ defmodule Ectomancer.Authorization do
       true ->
         {:error, "Policy module #{inspect(module)} does not implement authorize/2 or authorize/3"}
     end
-  end
-
-  defp deny(actor, action, handler, reason) do
-    Ectomancer.Telemetry.auth_denied(actor, action, handler)
-    {:error, reason}
   end
 
   @doc false
