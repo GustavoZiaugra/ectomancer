@@ -620,6 +620,7 @@ if Code.ensure_loaded?(Ecto) do
     end
 
     def format_error({:validation_errors, errors}) do
+      errors = errors |> nested_errors() |> Map.new()
       validation_type = infer_validation_type(errors)
 
       field_errors =
@@ -671,6 +672,21 @@ if Code.ensure_loaded?(Ecto) do
 
     def format_error(_reason) do
       {-32_603, "Tool execution failed", %{}}
+    end
+
+    # Errors of embeds are maps, in a list for `embeds_many`. Their fields are reported
+    # as `address.street` and `addresses.0.street`.
+    defp nested_errors(errors) when is_map(errors) do
+      Enum.flat_map(errors, fn
+        {field, nested} when is_map(nested) ->
+          for {name, messages} <- nested_errors(nested), do: {"#{field}.#{name}", messages}
+
+        {field, [first | _] = list} when is_map(first) ->
+          nested_errors(%{field => list |> Enum.with_index(&{&2, &1}) |> Map.new()})
+
+        {field, messages} ->
+          [{field, messages}]
+      end)
     end
 
     defp extract_null_violation_field(reason) when is_binary(reason) do

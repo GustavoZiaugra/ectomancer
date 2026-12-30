@@ -21,6 +21,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `read_after_writes: true`, because the database generates it.
 - `upsert` does not change the primary key of an existing record.
 - The input schema of list parameters says what their items are.
+- Embeds are objects, or arrays of objects, in the input schema of a tool.
 
 ### Fixed
 
@@ -67,6 +68,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   work.
 - `create`, `upsert` and `batch_create` work for schemas with a natural or composite
   primary key.
+- Embeds can be written. Their parameters were published and checked as strings. Without
+  a `changeset/2`, a schema with an embed could not be written at all.
 
 ### Documentation
 

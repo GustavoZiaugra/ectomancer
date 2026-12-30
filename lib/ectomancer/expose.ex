@@ -896,6 +896,11 @@ if Code.ensure_loaded?(Ecto) do
     end
 
     def get_ecto_type_for_param(:map), do: :map
+
+    def get_ecto_type_for_param({:parameterized, {Ecto.Embedded, %{cardinality: cardinality}}}) do
+      if cardinality == :many, do: {:array, :map}, else: :map
+    end
+
     def get_ecto_type_for_param(_), do: :string
 
     defp build_tool_name(action, resource_name, namespace) do

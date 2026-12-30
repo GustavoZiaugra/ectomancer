@@ -789,6 +789,20 @@ end
 This includes each field of a composite key. When the schema has a `changeset/2`, it needs
 to cast the key too. With `only:`, name the key in the list.
 
+## Embeds
+
+`embeds_one` is an object and `embeds_many` an array of objects:
+
+```
+create_customer {"name": "Ann", "address": {"street": "Main St 1"}}
+```
+
+A schema with a `changeset/2` needs to call `cast_embed/3`. Without one, Ectomancer casts
+the embed, with the `changeset/2` of the embedded schema if it has one. Writing to an embed
+that already has a value follows its `on_replace:` option, as always in Ecto. By default,
+the client can only change it by sending its `id` along. Use `on_replace: :update` or
+`on_replace: :delete` if clients may replace it.
+
 ## Batch operations
 
 Perform multi-record mutations in a single transactional call:
