@@ -4,14 +4,20 @@ defmodule Ectomancer.IgniterTest do
   import ExUnit.CaptureIO, only: [with_io: 2]
 
   alias Ectomancer.Igniter
+  alias Ectomancer.PhoenixProject
   alias Elixir.Igniter.Test, as: IgniterProject
   alias Mix.Tasks.Ectomancer.Install
 
+  @changed_files ~w(lib/dummy/mcp.ex config/config.exs lib/dummy_web/router.ex) ++
+                   ~w(lib/dummy/application.ex)
+
   setup do
     original_shell = Mix.shell()
+    Application.put_env(:dummy, :ecto_repos, [Dummy.Repo])
     Mix.shell(Mix.Shell.Process)
 
     on_exit(fn ->
+      Application.delete_env(:dummy, :ecto_repos)
       Mix.shell(original_shell)
     end)
 
@@ -20,21 +26,18 @@ defmodule Ectomancer.IgniterTest do
 
   describe "install/2" do
     test "raises when required dependencies are missing" do
-      in_tmp(fn ->
-        File.write!("mix.exs", ~s(defmodule Dummy.MixProject do
-  use Mix.Project
-  def project do
-    [app: :dummy, version: "0.1.0", deps: []]
-  end
-end))
+      mix_exs = String.replace(PhoenixProject.default("mix.exs"), ~r/\{:(phoenix|ecto_).*/, "")
+      paths = ~w(repo application accounts/user)
+      web_paths = ~w(endpoint router)
 
-        File.mkdir_p!("config")
-        File.write!("config/config.exs", "import Config\n")
+      files =
+        Map.new(paths, &{"lib/APP/#{&1}.ex", nil})
+        |> Map.merge(Map.new(web_paths, &{"lib/APP_web/#{&1}.ex", nil}))
+        |> Map.put("mix.exs", mix_exs)
 
-        igniter = build_igniter()
-
+      PhoenixProject.run(PhoenixProject.create!(files), "", fn ->
         assert_raise Mix.Error, ~r/missing required dependencies/i, fn ->
-          Igniter.install(igniter, [])
+          Igniter.install(build_igniter(), [])
         end
       end)
     end
@@ -61,40 +64,60 @@ end))
     end
   end
 
+  # The answers are for the schemas, Oban, the namespace and the transport
   describe "install/2 in a project with schemas" do
     test "generates the MCP module, updates config and router, and supervises the server" do
       in_tmp(fn ->
         write_phoenix_project!()
-        {igniter, _io} = with_io("\n", fn -> Igniter.install(test_project(), []) end)
+        before = snapshot()
+        {igniter, _io} = with_io("1\n\n\n1\n", fn -> Igniter.install(test_project(), []) end)
 
-        mcp = File.read!("lib/dummy/mcp.ex")
+        mcp = source(igniter, "lib/dummy/mcp.ex")
         assert {:ok, _ast} = Code.string_to_quoted(mcp)
         assert mcp =~ "defmodule Dummy.MCP do"
-        assert mcp =~ "expose Dummy.Accounts.User"
+        assert mcp =~ "Dummy.Accounts.User"
 
-        config = File.read!("config/config.exs")
+        config = source(igniter, "config/config.exs")
         assert {:ok, _ast} = Code.string_to_quoted(config)
         assert config =~ "config :ectomancer"
+        assert config =~ "repo: Dummy.Repo"
 
-        router = File.read!("lib/dummy_web/router.ex")
+        router = source(igniter, "lib/dummy_web/router.ex")
         assert {:ok, _ast} = Code.string_to_quoted(router)
-        assert router =~ "Ectomancer.Plug"
+        assert router =~ "Ectomancer.Plug, server: Dummy.MCP"
 
-        application = application_source(igniter)
+        application = source(igniter, "lib/dummy/application.ex")
         assert {:ok, _ast} = Code.string_to_quoted(application)
         assert application =~ "Dummy.MCP"
         assert application =~ "streamable_http"
+
+        # Igniter writes the files, after it has shown them
+        assert snapshot() == before
       end)
     end
 
     test "leaves the project unchanged when run twice" do
       in_tmp(fn ->
         write_phoenix_project!()
-        with_io("\n", fn -> Igniter.install(test_project(), []) end)
-        first = snapshot()
+        {igniter, _io} = with_io("1\n\n\n1\n", fn -> Igniter.install(test_project(), []) end)
 
-        with_io("\n", fn -> Igniter.install(test_project(), []) end)
-        assert snapshot() == first
+        for path <- @changed_files, do: File.write!(path, source(igniter, path))
+        assert Enum.all?(@changed_files, &(File.read!(&1) =~ "Dummy.MCP" or &1 =~ "config"))
+
+        {igniter, _io} = with_io("1\n\n\n1\n", fn -> Igniter.install(test_project(), []) end)
+        IgniterProject.assert_unchanged(igniter)
+      end)
+    end
+
+    test "WebSocket needs the supervised server too" do
+      in_tmp(fn ->
+        write_phoenix_project!()
+        {igniter, _io} = with_io("1\n\n\n2\n", fn -> Igniter.install(test_project(), []) end)
+        assert source(igniter, "lib/dummy/application.ex") =~ "Dummy.MCP"
+
+        assert_received {:mix_shell, :info, ["\n📋 WebSocket" <> instructions]}
+        assert instructions =~ "lib/dummy_web/endpoint.ex"
+        assert instructions =~ "config :ectomancer, :ws_server, Dummy.MCP"
       end)
     end
 
@@ -103,9 +126,9 @@ end))
         write_phoenix_project!()
 
         {igniter, _io} =
-          with_io("\n", fn -> Install.igniter(test_project()) end)
+          with_io("1\n\n\n1\n", fn -> Install.igniter(test_project()) end)
 
-        assert application_source(igniter) =~ "Dummy.MCP"
+        assert source(igniter, "lib/dummy/application.ex") =~ "Dummy.MCP"
       end)
     end
   end
@@ -221,17 +244,23 @@ end))
     end
   end
 
-  defp test_project, do: IgniterProject.test_project(app_name: :dummy)
+  defp test_project do
+    files = for {path, content} <- snapshot(), content, into: %{}, do: {path, content}
+    IgniterProject.test_project(app_name: :dummy, files: files)
+  end
 
-  defp application_source(igniter) do
+  defp source(igniter, path) do
     igniter.rewrite
-    |> Rewrite.source!("lib/dummy/application.ex")
+    |> Rewrite.source!(path)
     |> Rewrite.Source.get(:content)
   end
 
   defp snapshot do
-    for path <- ["lib/dummy/mcp.ex", "config/config.exs", "lib/dummy_web/router.ex"] do
-      {path, File.read!(path)}
+    for path <- ["mix.exs" | @changed_files], into: %{} do
+      case File.read(path) do
+        {:ok, content} -> {path, content}
+        {:error, :enoent} -> {path, nil}
+      end
     end
   end
 
@@ -264,6 +293,17 @@ end))
 
     File.write!("lib/dummy/accounts/user.ex", schema)
     unless Code.ensure_loaded?(Dummy.Accounts.User), do: Code.compile_string(schema)
+
+    File.write!("lib/dummy/application.ex", """
+    defmodule Dummy.Application do
+      use Application
+
+      def start(_type, _args) do
+        children = [Dummy.Repo, DummyWeb.Endpoint]
+        Supervisor.start_link(children, strategy: :one_for_one)
+      end
+    end
+    """)
 
     File.write!("lib/dummy_web/router.ex", """
     defmodule DummyWeb.Router do

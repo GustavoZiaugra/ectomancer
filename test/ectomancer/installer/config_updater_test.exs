@@ -190,7 +190,7 @@ defmodule Ectomancer.Installer.ConfigUpdaterTest do
       defmodule TestWeb.Router do
         use Phoenix.Router
 
-        forward "/mcp", Ectomancer.Plug
+        forward "/mcp", Ectomancer.Plug, server: Test.MCP
       end
       """
 
@@ -198,6 +198,7 @@ defmodule Ectomancer.Installer.ConfigUpdaterTest do
 
       result = ConfigUpdater.update_router_exs(router_path)
       assert :not_modified = result
+      assert File.read!(router_path) == content
 
       File.rm_rf!(path)
     end

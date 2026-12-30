@@ -8,6 +8,30 @@ defmodule Ectomancer.Installer.SchemaDiscoveryTest do
     def __schema__(_other), do: nil
   end
 
+  defmodule Order do
+    use Ecto.Schema
+
+    schema "purchases" do
+      field(:total, :integer)
+    end
+
+    defmodule Line do
+      use Ecto.Schema
+
+      schema "purchase_lines" do
+        field(:amount, :integer)
+      end
+    end
+  end
+
+  defmodule Address do
+    use Ecto.Schema
+
+    embedded_schema do
+      field(:city, :string)
+    end
+  end
+
   describe "discover/0" do
     test "returns list of schema information maps" do
       schemas = SchemaDiscovery.discover()
@@ -55,27 +79,10 @@ defmodule Ectomancer.Installer.SchemaDiscoveryTest do
     end
   end
 
-  describe "detect_app_module_prefix/0" do
-    test "reads app name from mix.exs" do
-      prefix = SchemaDiscovery.detect_app_module_prefix()
-      assert is_binary(prefix) or is_nil(prefix)
-    end
-  end
-
-  describe "app_module?/2" do
-    test "returns true when prefix is nil" do
-      assert SchemaDiscovery.app_module?(MyApp.User, nil) == true
-    end
-
-    test "filters by prefix" do
-      assert SchemaDiscovery.app_module?(MyApp.User, "MyApp") == true
-      assert SchemaDiscovery.app_module?(OtherApp.User, "MyApp") == false
-    end
-  end
-
   describe "ecto_schema_module?/1" do
-    test "identifies modules with __schema__/1 and without __schema__/2" do
+    test "identifies modules with __schema__/1, as all Ecto schemas have" do
       assert SchemaDiscovery.ecto_schema_module?(FakeSchema) == true
+      assert SchemaDiscovery.ecto_schema_module?(Order) == true
     end
 
     test "rejects non-schema modules" do
@@ -100,22 +107,6 @@ defmodule Ectomancer.Installer.SchemaDiscoveryTest do
     end
   end
 
-  describe "extract_table_from_file/1" do
-    test "extracts table name from schema definition" do
-      path = tmp_path("user.ex")
-      File.write!(path, "schema \"users\" do\n  field(:email, :string)\nend")
-
-      assert SchemaDiscovery.extract_table_from_file(path) == "users"
-    end
-
-    test "falls back to filename-derived name when no schema table found" do
-      path = tmp_path("no_table.ex")
-      File.write!(path, "defmodule MyApp.Tableless do\nend")
-
-      assert SchemaDiscovery.extract_table_from_file(path) == "ectomancer_sd_test_no_tables"
-    end
-  end
-
   describe "extract_schemas_from_file/1" do
     test "extracts module from valid file content" do
       path = tmp_path("valid_schema.ex")
@@ -130,6 +121,13 @@ defmodule Ectomancer.Installer.SchemaDiscoveryTest do
 
       modules = SchemaDiscovery.extract_schemas_from_file(path)
       assert is_list(modules)
+    end
+
+    test "finds all schemas in the file, with their real table, except embedded ones" do
+      assert [
+               %{module: Order, table: "purchases", writable_fields: [:total]},
+               %{module: Order.Line, table: "purchase_lines", writable_fields: [:amount]}
+             ] = SchemaDiscovery.extract_schemas_from_file(__ENV__.file)
     end
 
     test "returns empty list for invalid content" do

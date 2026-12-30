@@ -10,6 +10,13 @@ if Code.ensure_loaded?(Igniter) do
 
         mix igniter.install ectomancer
 
+    If Ectomancer is already a dependency:
+
+        mix ectomancer.install
+
+        # Only show the changes
+        mix ectomancer.install --dry-run
+
     This will:
     1. Check for required dependencies (Ecto, Plug)
     2. Discover Ecto schemas in your project

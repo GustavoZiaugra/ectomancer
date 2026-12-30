@@ -37,6 +37,11 @@ defmodule Ectomancer.Installer.DependencyCheckerTest do
       assert DependencyChecker.dep_exists?(:plug) == true
     end
 
+    test "returns true for dependencies of dependencies, which mix.exs does not name" do
+      refute File.read!("mix.exs") =~ "{:db_connection"
+      assert DependencyChecker.dep_exists?(:db_connection)
+    end
+
     test "returns false for non-existing deps" do
       assert DependencyChecker.dep_exists?(:nonexistent_dep_12345) == false
     end
