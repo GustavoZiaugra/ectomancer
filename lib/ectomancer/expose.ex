@@ -314,7 +314,7 @@ if Code.ensure_loaded?(Ecto) do
 
       soft_delete = resolve_soft_delete(schema, opts)
 
-      actions = if soft_delete, do: base_actions ++ [:restore], else: base_actions
+      actions = if soft_delete, do: Enum.uniq(base_actions ++ [:restore]), else: base_actions
 
       # Readonly strips every mutating action — applied after restore auto-add
       # so that `readonly: true, soft_delete: true` never emits a restore tool.
@@ -702,8 +702,8 @@ if Code.ensure_loaded?(Ecto) do
           %{
             "name" => Atom.to_string(field),
             "type" => SchemaIntrospection.type_to_string(ecto_type),
-            "required" =>
-              field not in config.writable_fields and field not in introspection.primary_key
+            # The schema does not tell which of the other fields its changeset requires
+            "required" => field in introspection.primary_key and field in config.insertable_fields
           }
         end)
 
@@ -912,6 +912,7 @@ if Code.ensure_loaded?(Ecto) do
     end
 
     def get_ecto_type_for_param(:map), do: :map
+    def get_ecto_type_for_param({:map, _inner}), do: :map
 
     def get_ecto_type_for_param({:parameterized, {Ecto.Embedded, %{cardinality: cardinality}}}) do
       if cardinality == :many, do: {:array, :map}, else: :map

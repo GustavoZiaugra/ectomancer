@@ -397,13 +397,20 @@ if Code.ensure_loaded?(Ecto) do
           writable
         end
 
-      changeset = changeset_for(schema_module, existing, update_attrs, writable)
+      changeset =
+        schema_module
+        |> changeset_for(existing, update_attrs, writable)
+        |> restore_upserted(sd_field)
 
       case update_and_verify_scope(repo, changeset, schema_module, Keyword.get(opts, :scope)) do
         {:ok, record} -> {:ok, {record, :updated}}
         {:error, reason} -> {:error, reason}
       end
     end
+
+    # The `changeset/2` of a schema seldom casts its soft-delete field.
+    defp restore_upserted(changeset, nil), do: changeset
+    defp restore_upserted(changeset, field), do: Ecto.Changeset.change(changeset, %{field => nil})
 
     defp resolve_upsert_update_attrs(attrs, :replace_all, _conflict_fields) do
       attrs

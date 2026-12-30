@@ -31,6 +31,21 @@ defmodule Ectomancer.ResourceTest do
     expose(TestPost, actions: [:list, :get])
   end
 
+  defmodule Tag do
+    use Ecto.Schema
+
+    @primary_key {:slug, :string, autogenerate: false}
+    schema "resource_tags" do
+      field(:label, :string)
+      timestamps()
+    end
+  end
+
+  defmodule TagMCP do
+    use Ectomancer, name: "tags", version: "1.0.0"
+    expose(Tag, only: [:slug, :label, :inserted_at])
+  end
+
   describe "per-schema resource generation" do
     test "generates Resource module for each schema" do
       assert {:module, _} = Code.ensure_loaded(ResourceMCP.Resource.TestUser)
@@ -82,6 +97,14 @@ defmodule Ectomancer.ResourceTest do
       title_field = Enum.find(metadata["fields"], fn f -> f["name"] == "title" end)
       assert title_field
       assert title_field["type"] == "string"
+    end
+
+    test "only a primary key that the client chooses is required" do
+      {:reply, response, _frame} = TagMCP.Resource.Tag.read(%{}, %Anubis.Server.Frame{})
+      fields = Jason.decode!(response.contents["text"])["fields"]
+
+      assert Map.new(fields, &{&1["name"], &1["required"]}) ==
+               %{"slug" => true, "label" => false, "inserted_at" => false}
     end
 
     test "resource available_actions reflects expose config" do
