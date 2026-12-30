@@ -152,6 +152,10 @@ if Code.ensure_loaded?(Phoenix.Socket.Transport) do
         {:ok, nil} -> []
         {:error, error} -> [encode_error(error, decoded["id"])]
       end
+    catch
+      # The session goes on: it finishes the call and then handles the next messages
+      :exit, {:timeout, _call} ->
+        [timeout_error(state.timeout, decoded["id"])]
     end
 
     defp dispatch(decoded, state) do
@@ -227,6 +231,16 @@ if Code.ensure_loaded?(Phoenix.Socket.Transport) do
         query_params: state.params || %{},
         auth: nil
       }
+    end
+
+    defp timeout_error(timeout, id) do
+      Logger.warning("Ectomancer.WebSocket: a request took more than #{timeout} ms")
+      message = "The request took more than #{timeout} ms"
+
+      :internal_error
+      |> Error.protocol(%{message: message})
+      |> Error.build_json_rpc(id)
+      |> Jason.encode!()
     end
 
     defp encode_error(reason, id) do
