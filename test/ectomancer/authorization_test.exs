@@ -189,4 +189,53 @@ defmodule Ectomancer.AuthorizationTest do
       assert Authorization.enabled?(handler: nil, parent_auth: [handler: fn _, _ -> true end])
     end
   end
+
+  describe "any_allowed?/3" do
+    defp any_allowed?(handlers) do
+      checks = Enum.map(handlers, &{[:list], [handler: &1]})
+      Ectomancer.Authorization.any_allowed?(:actor, checks, "a test")
+    end
+
+    @tag capture_log: true
+    test "refuses when a policy raises, throws or exits, and still tries the others" do
+      for handler <- [
+            fn _, _ -> raise "oops" end,
+            fn _, _ -> throw(:oops) end,
+            fn _, _ -> exit(:noproc) end
+          ] do
+        refute any_allowed?([handler])
+        assert any_allowed?([handler, fn _, _ -> true end])
+      end
+
+      refute any_allowed?([])
+    end
+  end
+
+  test "a function that returns :ok, as many calls do by accident, refuses" do
+    assert {:error, _} = Ectomancer.Authorization.check(1, :list, handler: fn _, _ -> :ok end)
+  end
+
+  test "the denied event names the handler that refused" do
+    test = self()
+    id = make_ref()
+    event = [:ectomancer, :authorization, :denied]
+    notify = fn _event, _, metadata, _ -> send(test, {:denied, metadata.handler}) end
+    :telemetry.attach(id, event, notify, nil)
+    on_exit(fn -> :telemetry.detach(id) end)
+
+    refuse = fn _, _ -> false end
+    allow = fn _, _ -> true end
+    scope = fn _, _ -> {:ok, :scoped, & &1} end
+
+    for {opts, handler} <- [
+          {[handler: allow, parent_auth: [handler: refuse]], refuse},
+          {[handler: refuse, parent_auth: [handler: allow]], refuse},
+          {[handler: scope, scopes: false], scope}
+        ] do
+      assert {:error, _} = Ectomancer.Authorization.check(1, :list, opts)
+      assert_received {:denied, name}
+      assert name == inspect(handler)
+      refute_received {:denied, _}
+    end
+  end
 end

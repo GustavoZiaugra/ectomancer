@@ -471,6 +471,7 @@ routes and custom tools named `get_*` public.
 > The resources at `ectomancer://schemas` describe the exposed schemas: field names and
 > types, associations and actions, but no rows. A client can read the ones of the
 > schemas whose tools it can use, that is, when the policies allow at least one action.
+> When a schema is exposed twice under one name, the last `expose` decides.
 > The names of all tools and resources, and the parameters of the tools, are listed for
 > every client that can connect. `expose` with `resource: false` leaves a schema out.
 

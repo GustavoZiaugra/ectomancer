@@ -729,7 +729,26 @@ if Code.ensure_loaded?(Ecto) do
         "title" => "#{Macro.camelize(resource_name)} Schema"
       }
 
+      access_module = Module.concat(module_name, Access)
+
       quote do
+        # Outside of the resource module, whose functions and imports, such as `read/2`
+        # and `field/2`, would clash with what the code of a policy can call. A tool has
+        # none of them, and requires Logger.
+        defmodule unquote(access_module) do
+          @moduledoc false
+
+          require Logger
+
+          def allowed?(actor) do
+            Ectomancer.Authorization.any_allowed?(
+              actor,
+              unquote(authorization_checks(config)),
+              unquote(resource_uri)
+            )
+          end
+        end
+
         defmodule unquote(module_name) do
           use Anubis.Server.Component,
             type: :resource,
@@ -741,20 +760,25 @@ if Code.ensure_loaded?(Ecto) do
 
           def description, do: "Schema metadata for #{unquote(resource_name)}"
 
-          @doc false
-          def __readable_by__(actor) do
-            Ectomancer.Authorization.any_allowed?(
-              actor,
-              unquote(authorization_checks(config)),
-              unquote(resource_uri)
-            )
-          end
-
           def read(_params, frame) do
             actor = frame.assigns[:ectomancer_actor]
 
-            if __readable_by__(actor) do
-              read_metadata(frame)
+            if unquote(access_module).allowed?(actor) do
+              metadata = %{
+                "name" => unquote(resource_name),
+                "module" => unquote(schema_module_str),
+                "uri" => unquote(resource_uri),
+                "fields" => unquote(Macro.escape(fields_meta)),
+                "associations" => unquote(Macro.escape(assocs_meta)),
+                "primary_key" => unquote(Macro.escape(pk_meta)),
+                "available_actions" => unquote(Macro.escape(actions_meta))
+              }
+
+              {:reply,
+               %Anubis.Server.Response{
+                 type: :resource,
+                 contents: %{"text" => Jason.encode!(metadata)}
+               }, frame}
             else
               Ectomancer.Telemetry.auth_denied(actor, :read, __MODULE__)
 
@@ -767,29 +791,29 @@ if Code.ensure_loaded?(Ecto) do
               {:error, error, frame}
             end
           end
-
-          defp read_metadata(frame) do
-            metadata = %{
-              "name" => unquote(resource_name),
-              "module" => unquote(schema_module_str),
-              "uri" => unquote(resource_uri),
-              "fields" => unquote(Macro.escape(fields_meta)),
-              "associations" => unquote(Macro.escape(assocs_meta)),
-              "primary_key" => unquote(Macro.escape(pk_meta)),
-              "available_actions" => unquote(Macro.escape(actions_meta))
-            }
-
-            {:reply,
-             %Anubis.Server.Response{
-               type: :resource,
-               contents: %{"text" => Jason.encode!(metadata)}
-             }, frame}
-          end
         end
 
         require Anubis.Server
         Anubis.Server.component(unquote(module_name))
-        @ectomancer_resources {unquote(module_name), unquote(Macro.escape(resource_entry))}
+
+        Ectomancer.Expose.warn_about_duplicate_resource(
+          @ectomancer_resources,
+          unquote(access_module),
+          unquote(resource_uri)
+        )
+
+        @ectomancer_resources {unquote(access_module), unquote(Macro.escape(resource_entry))}
+      end
+    end
+
+    @doc false
+    def warn_about_duplicate_resource(resources, access_module, uri) do
+      if List.keymember?(resources, access_module, 0) do
+        IO.warn("""
+        The resource #{uri} is defined twice, and the last `expose` replaces the other one, \
+        also for who can read it. Use `as:` or `namespace:` to give one of them another \
+        name, or `resource: false` to leave it out.
+        """)
       end
     end
 

@@ -318,7 +318,8 @@ defmodule Ectomancer do
         :ok
       end
     else
-      resources = Enum.reverse(resources)
+      # The same schema can be exposed twice, with different actions
+      resources = resources |> Enum.uniq() |> Enum.reverse()
 
       quote do
         # Not `Resource.Schemas`, which is the module of a custom `resource :schemas`
@@ -337,8 +338,8 @@ defmodule Ectomancer do
             actor = frame.assigns[:ectomancer_actor]
 
             schemas_list =
-              for {module, entry} <- unquote(Macro.escape(resources)),
-                  module.__readable_by__(actor),
+              for {access, entry} <- unquote(Macro.escape(resources)),
+                  access.allowed?(actor),
                   do: entry
 
             {:reply,
