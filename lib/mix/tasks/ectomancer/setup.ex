@@ -16,8 +16,21 @@ defmodule Mix.Tasks.Ectomancer.Setup do
   2. Scans for Ecto schemas in the project
   3. Prompts user to select which schemas to expose
   4. Asks about optional features (Oban bridge, custom namespace)
-  5. Generates MCP module and updates configuration files
-  6. Provides next steps for the user
+  5. Generates the MCP module with read-only tools
+  6. Adds the repo to config.exs, the `/mcp` route to the router, and the MCP server
+     to the supervision tree in application.ex
+  7. Provides next steps for the user, with the code to add for each file that it
+     could not change
+
+  You can run it again. It adds what is missing, and asks before it replaces an MCP
+  module with other code.
+
+  ## Umbrella projects
+
+  Run it in the application that has your schemas (`cd apps/my_app`), or in the web
+  application that depends on it. It uses the config of the umbrella, and finds the
+  router in `apps/my_app_web`. The application needs `ectomancer` and `plug` in its own
+  `mix.exs`.
 
   ## Examples
 
@@ -39,7 +52,7 @@ defmodule Mix.Tasks.Ectomancer.Setup do
 
   - `0` - Success
   - `1` - No schemas found or no schemas selected
-  - `2` - File generation error
+  - `2` - `lib/my_app/mcp.ex` exists and is not an Ectomancer server
   - `3` - Missing required dependencies
   """
 
@@ -47,29 +60,56 @@ defmodule Mix.Tasks.Ectomancer.Setup do
 
   alias Ectomancer.Installer.ConfigUpdater
   alias Ectomancer.Installer.DependencyChecker
+  alias Ectomancer.Installer.Patches
+  alias Ectomancer.Installer.Project
   alias Ectomancer.Installer.SchemaDiscovery
   alias Ectomancer.Installer.TemplateRenderer
 
   @impl Mix.Task
   def run(_args) do
+    if Mix.Project.umbrella?() do
+      Mix.raise(
+        "Cannot set up Ectomancer in the root of an umbrella project. " <>
+          "Run the task in the application that has your schemas, for example in apps/my_app."
+      )
+    end
+
     Mix.Task.run("compile")
     Mix.shell().info("\n🚀 Setting up Ectomancer...")
 
     app_name = detect_app_name()
 
     check_dependencies!()
+    check_mcp_file!(app_name)
     schemas = discover_schemas!()
     selected_schemas = select_schemas!(schemas)
 
     optional_deps = DependencyChecker.check_optional()
     include_oban = if :oban in optional_deps, do: prompt_for_oban_bridge(), else: false
     namespace = prompt_for_namespace()
+    repo = select_repo(app_name)
 
     mcp_path = generate_mcp_module(selected_schemas, include_oban, namespace, app_name)
-    update_configuration_files(app_name)
-    print_summary(selected_schemas, include_oban, namespace, mcp_path)
+    server = mcp_module_name(app_name)
+    results = update_configuration_files(app_name, repo, server)
+    manual_steps = manual_steps(results, repo, server)
+    print_summary(selected_schemas, include_oban, namespace, mcp_path, manual_steps)
 
     :ok
+  end
+
+  defp check_mcp_file!(app_name) do
+    if Project.existing_server(app_name) == :other do
+      Mix.shell().error("\n❌ #{other_file_message(app_name)}")
+      Mix.shell().info("   Exiting...")
+      exit({:shutdown, 2})
+    end
+  end
+
+  @doc false
+  def other_file_message(app_name) do
+    "#{Project.mcp_path(app_name)} exists, but it is not a module with `use Ectomancer`. " <>
+      "Move it to another path, or set up Ectomancer by hand (see its README)."
   end
 
   defp check_dependencies! do
@@ -127,41 +167,84 @@ defmodule Mix.Tasks.Ectomancer.Setup do
     mcp_path = get_mcp_module_path(app_name)
     module_name = mcp_module_name(app_name)
 
-    case TemplateRenderer.generate_mcp_module(
-           schemas: selected_schemas,
-           output_path: mcp_path,
-           include_oban: include_oban,
-           namespace: namespace,
-           module_name: module_name
-         ) do
-      {:ok, message} ->
-        Mix.shell().info("   ✓ #{message}")
+    opts = [
+      schemas: selected_schemas,
+      output_path: mcp_path,
+      include_oban: include_oban,
+      namespace: namespace,
+      module_name: module_name
+    ]
 
-      :not_modified ->
-        Mix.shell().info("   ℹ️  MCP module already exists and is up to date")
+    with :error <- TemplateRenderer.generate_mcp_module(opts),
+         true <- overwrite?(mcp_path) do
+      TemplateRenderer.generate_mcp_module([overwrite: true] ++ opts)
     end
+    |> print_mcp_module_result(mcp_path)
 
     mcp_path
   end
 
-  defp update_configuration_files(app_name) do
+  defp print_mcp_module_result({:ok, message}, _path), do: Mix.shell().info("   ✓ #{message}")
+
+  defp print_mcp_module_result(:not_modified, _path),
+    do: Mix.shell().info("   ℹ️  MCP module already exists and is up to date")
+
+  defp print_mcp_module_result(false, path),
+    do: Mix.shell().info("   ℹ️  Kept #{path} as it is")
+
+  @doc false
+  def overwrite?(path) do
+    Mix.shell().info("? #{path} already exists with other code. Replace it? (y/N)")
+    yes?()
+  end
+
+  defp update_configuration_files(app_name, repo, server) do
     Mix.shell().info("\n⚙️  Updating configuration files...")
 
+    # The task is only available when Ectomancer is a dependency. In an umbrella it can
+    # be one of another application, and a second entry could conflict with it
+    mix_path = if DependencyChecker.dep_exists?(:ectomancer), do: nil, else: "mix.exs"
+
     config = [
-      mix_path: "mix.exs",
-      config_path: "config/config.exs",
-      router_path: find_router_path(app_name)
+      mix_path: mix_path,
+      config_path: if(repo, do: Project.config_path()),
+      router_path: find_router_path(app_name),
+      application_path: Project.application_path(app_name),
+      repo: repo,
+      server: server
     ]
 
     results = ConfigUpdater.update_files(config)
+
     print_config_update_results(results)
+    results
   end
 
   @doc false
-  def print_summary(selected_schemas, include_oban, namespace, mcp_path) do
+  # The code to add for every file that is missing or could not be changed
+  def manual_steps(results, repo, server) do
+    steps = [
+      {:mix_exs, "the deps in mix.exs", Patches.dependency_code()},
+      {:config_exs, "config/config.exs", Patches.config_code(repo || "MyApp.Repo")},
+      {:router_exs, "your Phoenix router, outside of any scope", Patches.route_code(server)},
+      {:application_ex, "the children in your application.ex, before the endpoint",
+       Patches.child_code(server)}
+    ]
+
+    for {file, place, code} <- steps, missing?(file, results[file]), do: {place, code}
+  end
+
+  defp missing?(:mix_exs, nil), do: false
+  defp missing?(_file, result), do: result in [nil, :error]
+
+  @doc false
+  def print_summary(selected_schemas, include_oban, namespace, mcp_path, manual_steps \\ []) do
     tool_count = count_tools(selected_schemas)
 
-    Mix.shell().info("\n✅ Setup complete!")
+    if manual_steps == [],
+      do: Mix.shell().info("\n✅ Setup complete!"),
+      else: Mix.shell().info("\n⚠️  Setup is not finished. See the steps below.")
+
     Mix.shell().info("\n📋 Summary:")
     Mix.shell().info("   • Added #{length(selected_schemas)} schema(s)")
     Mix.shell().info("   • Generated #{tool_count} tool(s)")
@@ -169,12 +252,26 @@ defmodule Mix.Tasks.Ectomancer.Setup do
     Mix.shell().info("   • Namespace: #{namespace || "none"}")
     Mix.shell().info("   • MCP module: #{Path.basename(mcp_path)}")
 
+    print_manual_steps(manual_steps)
+
     Mix.shell().info("\n📝 Next steps:")
     Mix.shell().info("   1. Run: mix deps.get")
     Mix.shell().info("   2. Start server: mix phx.server")
     Mix.shell().info("   3. Test at: http://localhost:4000/mcp")
 
     Mix.shell().info("\n💡 Tip: You can modify #{mcp_path} to customize the exposed schemas.")
+  end
+
+  @doc false
+  def print_manual_steps([]), do: :ok
+
+  def print_manual_steps(manual_steps) do
+    Mix.shell().info("\n🔧 Ectomancer does not work until you make these changes:")
+
+    Enum.each(manual_steps, fn {place, code} ->
+      Mix.shell().info("\n   Add to #{place}:\n")
+      Mix.shell().info("       " <> String.replace(code, "\n", "\n       "))
+    end)
   end
 
   @doc false
@@ -233,23 +330,53 @@ defmodule Mix.Tasks.Ectomancer.Setup do
     end
   end
 
-  defp prompt_for_oban_bridge do
+  @doc false
+  def prompt_for_oban_bridge do
     Mix.shell().info("? Include Oban bridge? (y/N)")
-
-    input = get_input() |> String.downcase() |> String.trim()
-
-    case input do
-      input when input in ["y", "yes"] -> true
-      _ -> false
-    end
+    yes?()
   end
 
-  defp prompt_for_namespace do
+  defp yes?, do: (get_input() |> String.trim() |> String.downcase()) in ["y", "yes"]
+
+  @doc false
+  def prompt_for_namespace do
     Mix.shell().info("? Tool namespace? (e.g., 'MyApp', leave empty for none)")
 
     case get_input() |> String.trim() do
       "" -> nil
       value -> value
+    end
+  end
+
+  @doc false
+  # The name of the repo to configure, or nil when the user does not give one
+  def select_repo(app_name) do
+    case Project.repos(app_name) do
+      [repo] -> inspect(repo)
+      [] -> prompt_for_repo()
+      repos -> prompt_for_repo(repos)
+    end
+  end
+
+  defp prompt_for_repo do
+    Mix.shell().info("? Which Ecto repo should the tools use? (e.g., MyApp.Repo)")
+    name = get_input() |> String.trim()
+    if name =~ ~r/\A[A-Z]\w*(\.[A-Z]\w*)*\z/, do: name
+  end
+
+  defp prompt_for_repo(repos) do
+    repos
+    |> Enum.with_index(1)
+    |> Enum.each(fn {repo, index} -> Mix.shell().info("   [#{index}] #{inspect(repo)}") end)
+
+    Mix.shell().info("? Which Ecto repo should the tools use? (number)")
+
+    case get_input() |> String.trim() |> parse_selection() do
+      index when is_integer(index) and index in 0..(length(repos) - 1)//1 ->
+        repos |> Enum.at(index) |> inspect()
+
+      _ ->
+        nil
     end
   end
 
@@ -269,42 +396,14 @@ defmodule Mix.Tasks.Ectomancer.Setup do
   end
 
   @doc false
-  def get_mcp_module_path(app_name) do
-    "lib/#{app_name || "my_app"}/mcp.ex"
-  end
+  def get_mcp_module_path(app_name), do: Project.mcp_path(app_name)
 
   @doc false
-  def mcp_module_name(app_name) do
-    case app_name do
-      nil -> "MyApp.MCP"
-      name -> "#{Macro.camelize(name)}.MCP"
-    end
-  end
+  def mcp_module_name(app_name), do: Project.mcp_module(app_name)
 
   @doc false
-  def detect_app_name do
-    case File.read("mix.exs") do
-      {:ok, content} ->
-        case Regex.run(~r/app:\s*:(\w+)/, content) do
-          [_, app_name] -> app_name
-          _ -> nil
-        end
-
-      _ ->
-        nil
-    end
-  end
+  def detect_app_name, do: Project.app_name()
 
   @doc false
-  def find_router_path(app_name) do
-    if app_name do
-      [
-        "lib/#{app_name}_web/router.ex",
-        "lib/#{app_name}/router.ex"
-      ]
-    else
-      []
-    end
-    |> Enum.find(&File.exists?/1)
-  end
+  def find_router_path(app_name), do: Project.router_path(app_name)
 end

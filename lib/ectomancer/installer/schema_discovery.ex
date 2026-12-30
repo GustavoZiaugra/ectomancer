@@ -3,8 +3,11 @@ defmodule Ectomancer.Installer.SchemaDiscovery do
   Discovers Ecto schemas in a Phoenix/Elixir project.
 
   Supports two discovery methods:
-  1. File scanning: Scans lib/**/*.ex files for `use Ecto.Schema`
-  2. Module introspection: Uses Code.ensure_loaded? for compiled modules
+  1. Module introspection: Asks the compiled modules of the application, and of the
+     applications in the same umbrella that it depends on
+  2. File scanning: Scans lib/**/*.ex files for `use Ecto.Schema`
+
+  Only schemas with a table count. Embedded schemas have no rows to list.
 
   ## Usage
 
@@ -22,11 +25,14 @@ defmodule Ectomancer.Installer.SchemaDiscovery do
       # ]
   """
 
+  alias Ectomancer.Installer.Project
+  alias Ectomancer.Installer.Source
+
   @doc """
   Discovers all Ecto schemas in the current project.
 
-  Tries module introspection first (faster for compiled code),
-  then falls back to file scanning for any missed schemas.
+  Tries module introspection first, then falls back to file scanning for any
+  missed schemas.
   """
   @spec discover() ::
           list(%{
@@ -45,30 +51,29 @@ defmodule Ectomancer.Installer.SchemaDiscovery do
   @doc """
   Discovers schemas using module introspection.
 
-  Works best for compiled modules. Returns nil for embedded schemas.
+  Finds all schemas of the compiled application, however they are defined. Leaves out
+  embedded schemas.
   """
   @spec module_introspection() :: list(map())
   def module_introspection do
-    app_prefix = detect_app_module_prefix()
+    Project.app_name()
+    |> Project.apps()
+    |> Enum.flat_map(&app_modules/1)
+    |> Enum.sort()
+    |> schemas()
+  end
 
-    modules =
-      :code.all_loaded()
-      |> Enum.map(&elem(&1, 0))
-      |> Enum.filter(fn mod ->
-        ecto_schema_module?(mod) && app_module?(mod, app_prefix)
-      end)
+  defp app_modules(app) do
+    Application.load(app)
+    Application.spec(app, :modules) || []
+  end
 
-    Enum.map(modules, fn module ->
-      schema_info = analyze_module(module)
-
-      %{
-        module: module,
-        table: schema_info.table,
-        context: extract_context(module),
-        associations: schema_info.associations,
-        writable_fields: schema_info.writable_fields
-      }
-    end)
+  defp schemas(modules) do
+    for module <- modules,
+        ecto_schema_module?(module),
+        info = analyze_module(module),
+        is_binary(info.table),
+        do: Map.merge(info, %{module: module, context: extract_context(module)})
   end
 
   @doc """
@@ -98,7 +103,7 @@ defmodule Ectomancer.Installer.SchemaDiscovery do
           writable_fields: [atom()]
         }
   def analyze_module(module) do
-    table = module.__schema__(:table) || nil
+    table = module.__schema__(:source)
     associations = module.__schema__(:associations)
     writable_fields = Ectomancer.SchemaIntrospection.writable_fields(module)
 
@@ -112,35 +117,8 @@ defmodule Ectomancer.Installer.SchemaDiscovery do
   end
 
   @doc false
-  def detect_app_module_prefix do
-    case File.read("mix.exs") do
-      {:ok, content} ->
-        case Regex.run(~r/app:\s*:(\w+)/, content) do
-          [_, app_name] -> Macro.camelize(app_name)
-          _ -> nil
-        end
-
-      _ ->
-        nil
-    end
-  end
-
-  @doc false
-  def app_module?(_module, nil), do: true
-
-  @doc false
-  def app_module?(module, prefix) do
-    module
-    |> Module.split()
-    |> List.first()
-    |> Kernel.==(prefix)
-  end
-
-  @doc false
   def ecto_schema_module?(module) do
-    Code.ensure_loaded?(module) and
-      function_exported?(module, :__schema__, 1) and
-      !function_exported?(module, :__schema__, 2)
+    Code.ensure_loaded?(module) and function_exported?(module, :__schema__, 1)
   end
 
   @doc false
@@ -158,75 +136,35 @@ defmodule Ectomancer.Installer.SchemaDiscovery do
   @doc false
   def extract_schemas_from_file(file_path) do
     with {:ok, content} <- File.read(file_path),
-         {:ok, ast} <- Code.string_to_quoted(content) do
-      case ast do
-        {:defmodule, _meta, [{:__aliases__, _, module_parts}, _]} ->
-          module_parts
-          |> Module.concat()
-          |> extract_module_info(file_path)
-          |> case do
-            nil -> []
-            info -> [info]
-          end
-
-        _ ->
-          []
-      end
+         {:ok, ast} <- Source.parse(content) do
+      ast |> modules_in(nil) |> schemas()
     else
       _ -> []
     end
   end
 
-  defp extract_module_info(module, file_path) do
-    Code.ensure_loaded(module)
+  # All modules in the file, with the full names of nested ones
+  defp modules_in(ast, parent) do
+    ast
+    |> Source.expressions()
+    |> Enum.flat_map(fn
+      {:defmodule, _, [name | _]} = definition ->
+        case Source.alias_name(name) do
+          nil ->
+            []
 
-    if function_exported?(module, :__schema__, 1) do
-      table = extract_table_from_file(file_path)
-      context = extract_context(module)
-
-      associations =
-        try do
-          module.__schema__(:associations)
-        rescue
-          _ -> []
+          name ->
+            module = Module.concat(Enum.reject([parent, name], &is_nil/1))
+            [module | definition |> Source.do_block() |> nested_modules(module)]
         end
 
-      writable_fields =
-        try do
-          Ectomancer.SchemaIntrospection.writable_fields(module)
-        rescue
-          _ -> []
-        end
-
-      %{
-        module: module,
-        table: table,
-        context: context,
-        associations: associations,
-        writable_fields: writable_fields
-      }
-    end
-  rescue
-    _ -> nil
+      _other ->
+        []
+    end)
   end
 
-  @doc false
-  def extract_table_from_file(file_path) do
-    file_content = File.read!(file_path)
-
-    schema_pattern = ~r/schema\s+["'](\w+)["']\s+do/
-
-    case Regex.run(schema_pattern, file_content) do
-      [_, table_name] ->
-        table_name
-
-      _ ->
-        file_path
-        |> Path.basename(".ex")
-        |> Macro.underscore()
-        |> Kernel.<>("s")
-    end
-  end
+  defp nested_modules(nil, _parent), do: []
+  defp nested_modules(body, parent), do: Enum.flat_map(body, &modules_in(&1, parent))
 
   @doc false
   def extract_context(full_module_name) when is_atom(full_module_name) do

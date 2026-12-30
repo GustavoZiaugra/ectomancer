@@ -106,6 +106,74 @@ defmodule Ectomancer.Installer.TemplateRendererTest do
     end
   end
 
+  describe "the generated module" do
+    defmodule Accounts.User do
+      use Ecto.Schema
+      schema("users", do: field(:email, :string))
+    end
+
+    defp tools(namespace, include_oban) do
+      name = "Ectomancer.TemplateRendererTest.MCP#{System.unique_integer([:positive])}"
+      schemas = [%{module: Accounts.User}]
+
+      TemplateRenderer.generate_mcp_module_content(schemas, "a", "1.0.0", namespace, include_oban,
+        module_name: name
+      )
+      |> Code.compile_string()
+
+      tools = Module.concat([name]).__components__(:tool)
+      tools |> Enum.map(& &1.name) |> Enum.sort()
+    end
+
+    test "compiles with any namespace" do
+      for {namespace, prefix} <- [
+            {"my-app", "my_app_"},
+            {"My App", "my_app_"},
+            {"MyApp", "my_app_"},
+            {"My.App", "my_app_"},
+            {":admin", "admin_"},
+            {"1st", "1st_"},
+            {"\"]) x", "x_"},
+            {"!!", ""},
+            {"", ""},
+            {nil, ""}
+          ] do
+        assert tools(namespace, false) == [prefix <> "get_user", prefix <> "list_users"]
+      end
+    end
+
+    test "compiles with Oban, and lets nobody retry or cancel jobs" do
+      assert "retry_job" in tools(nil, true)
+      assert "my_app_cancel_job" in tools("my-app", true)
+
+      content = TemplateRenderer.generate_mcp_module_content([], "a", "1.0.0", nil, true)
+      assert content =~ "retry_job: fn _actor, _action -> false end"
+      assert content =~ "cancel_job: fn _actor, _action -> false end"
+    end
+  end
+
+  describe "generate_mcp_module/1" do
+    @describetag :tmp_dir
+
+    test "keeps a file with other code, unless told to overwrite it", %{tmp_dir: dir} do
+      path = Path.join(dir, "mcp.ex")
+      opts = [schemas: [%{module: Accounts.User}], output_path: path]
+      assert {:ok, _} = TemplateRenderer.generate_mcp_module(opts)
+
+      # What `mix format` and comments change does not matter
+      formatted = path |> File.read!() |> Code.format_string!() |> IO.iodata_to_binary()
+      File.write!(path, "# Mine\n" <> formatted)
+      assert TemplateRenderer.generate_mcp_module(opts) == :not_modified
+
+      File.write!(path, "defmodule Mine do\nend\n")
+      assert TemplateRenderer.generate_mcp_module(opts) == :error
+      assert File.read!(path) == "defmodule Mine do\nend\n"
+
+      assert {:ok, _} = TemplateRenderer.generate_mcp_module([overwrite: true] ++ opts)
+      assert File.read!(path) =~ "expose"
+    end
+  end
+
   describe "generate_config_entry/1" do
     test "generates config with default repo" do
       content = TemplateRenderer.generate_config_entry()
@@ -122,7 +190,10 @@ defmodule Ectomancer.Installer.TemplateRendererTest do
   describe "generate_router_entry/1" do
     test "generates router forward route" do
       content = TemplateRenderer.generate_router_entry()
-      assert String.contains?(content, ~s|forward "/mcp", Ectomancer.Plug|)
+      assert String.contains?(content, ~s|forward "/mcp", Ectomancer.Plug, server: MyApp.MCP|)
+
+      content = TemplateRenderer.generate_router_entry(server: "Shop.MCP")
+      assert String.contains?(content, ~s|forward "/mcp", Ectomancer.Plug, server: Shop.MCP|)
     end
   end
 end

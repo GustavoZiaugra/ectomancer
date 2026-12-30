@@ -1,6 +1,7 @@
 defmodule Mix.Tasks.Ectomancer.SetupTest do
   use ExUnit.Case, async: false
 
+  alias Ectomancer.PhoenixProject
   alias Mix.Tasks.Ectomancer.Setup
 
   setup do
@@ -37,24 +38,26 @@ end))
     end
 
     test "exits when required dependencies are missing" do
-      in_tmp(fn ->
-        File.write!("mix.exs", ~s(defmodule Dummy.MixProject do
-  use Mix.Project
-  def project do
-    [
-      app: :dummy,
-      version: "0.1.0",
-      deps: []
-    ]
-  end
-end))
+      mix_exs = String.replace(PhoenixProject.default("mix.exs"), ~r/\{:(phoenix|ecto_).*/, "")
 
-        File.mkdir_p!("lib/dummy")
-        File.mkdir_p!("config")
-        File.write!("config/config.exs", "import Config\n")
+      project =
+        PhoenixProject.create!(%{
+          "mix.exs" => mix_exs,
+          "lib/APP/repo.ex" => nil,
+          "lib/APP/application.ex" => nil,
+          "lib/APP/accounts/user.ex" => nil,
+          "lib/APP_web/endpoint.ex" => nil,
+          "lib/APP_web/router.ex" => nil,
+          "lib/APP.ex" => "defmodule MODULE do\nend\n"
+        })
 
-        assert catch_exit(Setup.run([])) == {:shutdown, 3}
-      end)
+      {_, output} =
+        PhoenixProject.run(project, "", fn ->
+          assert catch_exit(Setup.run([])) == {:shutdown, 3}
+        end)
+
+      assert output =~ "{:ecto, "
+      assert output =~ "{:plug, "
     end
   end
 
@@ -195,6 +198,27 @@ end))
 
       assert_received {:mix_shell, :info, [msg]}
       assert msg =~ "Setup complete"
+    end
+  end
+
+  describe "manual_steps/3" do
+    test "lists the code for files that are missing or were not changed" do
+      results = %{mix_exs: nil, config_exs: :error, router_exs: nil, application_ex: :error}
+
+      assert [
+               {"config/config.exs", "config :ectomancer,\n  repo: A.Repo"},
+               {_, "forward \"/mcp\", Ectomancer.Plug, server: A.MCP"},
+               {_, "{A.MCP, transport: {:streamable_http, start: true}}"}
+             ] = steps = Setup.manual_steps(results, "A.Repo", "A.MCP")
+
+      Setup.print_summary([%{writable_fields: []}], false, nil, "lib/a/mcp.ex", steps)
+      assert_received {:mix_shell, :info, [message]}
+      assert message =~ "not finished"
+    end
+
+    test "is empty when everything is in place" do
+      results = %{config_exs: {:ok, ""}, router_exs: :not_modified, application_ex: {:ok, ""}}
+      assert Setup.manual_steps(results, "A.Repo", "A.MCP") == []
     end
   end
 

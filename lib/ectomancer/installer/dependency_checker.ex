@@ -7,9 +7,10 @@ defmodule Ectomancer.Installer.DependencyChecker do
   @optional_deps [:phoenix, :oban]
 
   @doc """
-  Check if all required dependencies are present in mix.exs.
+  Check if all required dependencies are available to the project.
 
-  Returns :ok if all required deps are found, or {:error, [missing_deps]} if any are missing.
+  Dependencies of dependencies count: a Phoenix project gets Ecto from `ecto_sql` and
+  Plug from `phoenix`. Returns :ok if all required deps are found, or {:error, [missing_deps]} if any are missing.
   """
   @spec check_required() :: :ok | {:error, [atom()]}
   def check_required do
@@ -18,7 +19,7 @@ defmodule Ectomancer.Installer.DependencyChecker do
   end
 
   @doc """
-  Check which optional dependencies are present in mix.exs.
+  Check which optional dependencies are available to the project.
 
   Returns a list of found optional dependencies.
   """
@@ -40,25 +41,20 @@ defmodule Ectomancer.Installer.DependencyChecker do
 
     Add these to your mix.exs deps function, then run `mix deps.get` and try again.
     Example:
-        {:ecto, \"~> 3.12\"},
-        {:plug, \"~> 1.16\"}
+    #{Enum.map_join(missing_deps, ",\n", &"    {#{inspect(&1)}, #{inspect(requirement(&1))}}")}
     """
   end
 
+  defp requirement(:ecto), do: "~> 3.12"
+  defp requirement(:plug), do: "~> 1.20"
+  defp requirement(_dep), do: ">= 0.0.0"
+
   @doc """
-  Check if a specific dependency exists in mix.exs.
+  Check if a specific dependency is available to the project, directly or through
+  another dependency.
 
   Returns true if the dependency is found, false otherwise.
   """
   @spec dep_exists?(atom()) :: boolean
-  def dep_exists?(dep) do
-    case File.read("mix.exs") do
-      {:ok, content} ->
-        dep_string = Atom.to_string(dep)
-        String.contains?(content, "{:#{dep_string},")
-
-      _error ->
-        false
-    end
-  end
+  def dep_exists?(dep), do: dep in Mix.Project.deps_apps()
 end

@@ -6,7 +6,16 @@ defmodule Ectomancer.Installer.ConfigUpdater do
   - Adding dependency to mix.exs
   - Adding repo config to config/config.exs
   - Adding Plug route to router file
+  - Adding the MCP server to the supervision tree in application.ex
+
+  A file is only written when the result is valid Elixir. The functions return `:error`
+  and leave the file alone when they cannot tell where the change belongs.
   """
+
+  alias Ectomancer.Installer.Patches
+  alias Ectomancer.Installer.Project
+
+  @type result :: {:ok, String.t()} | :not_modified | :error
 
   @doc """
   Updates all necessary configuration files for Ectomancer.
@@ -14,9 +23,14 @@ defmodule Ectomancer.Installer.ConfigUpdater do
   ## Arguments
 
     * `opts` - Keyword list with options:
-      * `:mix_path` - Path to mix.exs (default: "mix.exs")
-      * `:config_path` - Path to config/config.exs (default: "config/config.exs")
-      * `:router_path` - Path to router file (auto-detected)
+      * `:mix_path` - Path to mix.exs (default: "mix.exs"). `nil` skips it
+      * `:config_path` - Path to config/config.exs (default: "config/config.exs").
+        `nil` skips it
+      * `:router_path` - Path to router file (skipped without it)
+      * `:application_path` - Path to application.ex (skipped without it)
+      * `:repo` - Ecto repo for the config (default: the repo of the current project)
+      * `:server` - MCP module for the route and the supervision tree (default: the
+        one of the current project)
 
   ## Returns
 
@@ -24,151 +38,88 @@ defmodule Ectomancer.Installer.ConfigUpdater do
     %{
       mix_exs: {:ok, "added dependency"} | :not_modified | :error,
       config_exs: {:ok, "added config"} | :not_modified | :error,
-      router_exs: {:ok, "added route"} | :not_modified | :error
+      router_exs: {:ok, "added route"} | :not_modified | :error,
+      application_ex: {:ok, "added child"} | :not_modified | :error
     }
+
+    Files that were skipped have `nil`.
   """
   @spec update_files(keyword()) :: map()
   def update_files(opts \\ []) do
     mix_path = Keyword.get(opts, :mix_path, "mix.exs")
     config_path = Keyword.get(opts, :config_path, "config/config.exs")
     router_path = Keyword.get(opts, :router_path, nil)
+    application_path = Keyword.get(opts, :application_path, nil)
 
     %{
-      mix_exs: update_mix_exs(mix_path),
-      config_exs: update_config_exs(config_path),
-      router_exs: if(router_path, do: update_router_exs(router_path))
+      mix_exs: if(mix_path, do: update_mix_exs(mix_path)),
+      config_exs: if(config_path, do: update_config_exs(config_path, opts)),
+      router_exs: if(router_path, do: update_router_exs(router_path, opts)),
+      application_ex: if(application_path, do: update_application_ex(application_path, opts))
     }
   end
 
   @doc """
   Updates mix.exs to add Ectomancer dependency.
   """
-  @spec update_mix_exs(String.t()) :: {:ok, String.t()} | :not_modified | :error
+  @spec update_mix_exs(String.t()) :: result()
   def update_mix_exs(path) do
-    if File.exists?(path) do
-      do_update_mix_exs(File.read!(path), path)
-    else
-      :error
-    end
-  end
-
-  defp do_update_mix_exs(content, path) do
-    if String.contains?(content, "{:ectomancer,") do
-      :not_modified
-    else
-      updated_content = add_to_deps_section(content)
-
-      if updated_content != content do
-        File.write!(path, updated_content)
-        {:ok, "Added {:ectomancer, \"~> 1.0\"} to mix.exs"}
-      else
-        :not_modified
-      end
-    end
+    update(path, &Patches.add_dependency/1, "Added #{Patches.dependency_code()} to mix.exs")
   end
 
   @doc """
   Updates config/config.exs with Ectomancer repo configuration.
+
+  Takes the option `:repo`, see `update_files/1`.
   """
-  @spec update_config_exs(String.t()) :: {:ok, String.t()} | :not_modified | :error
-  def update_config_exs(path) do
-    if File.exists?(path) do
-      do_update_config_exs(File.read!(path), path)
-    else
-      :error
-    end
-  end
-
-  defp do_update_config_exs(content, path) do
-    if String.contains?(content, "config :ectomancer,") do
-      :not_modified
-    else
-      updated_content = add_ectomancer_config(content)
-
-      if updated_content != content do
-        File.write!(path, updated_content)
-        {:ok, "Added Ectomancer config to config/config.exs"}
-      else
-        :not_modified
-      end
-    end
+  @spec update_config_exs(String.t(), keyword()) :: result()
+  def update_config_exs(path, opts \\ []) do
+    repo = module_name(opts[:repo]) || default_repo()
+    update(path, &Patches.add_config(&1, repo), "Added Ectomancer config to config/config.exs")
   end
 
   @doc """
   Updates router file with Ectomancer Plug route.
+
+  Takes the option `:server`, see `update_files/1`.
   """
-  @spec update_router_exs(String.t()) :: {:ok, String.t()} | :not_modified | :error
-  def update_router_exs(path) do
-    if File.exists?(path) do
-      do_update_router_exs(File.read!(path), path)
+  @spec update_router_exs(String.t(), keyword()) :: result()
+  def update_router_exs(path, opts \\ []) do
+    update(path, &Patches.add_route(&1, server(opts)), "Added MCP route to router")
+  end
+
+  @doc """
+  Adds the MCP server to the `children` in application.ex.
+
+  Takes the option `:server`, see `update_files/1`.
+  """
+  @spec update_application_ex(String.t(), keyword()) :: result()
+  def update_application_ex(path, opts \\ []) do
+    server = server(opts)
+    update(path, &Patches.add_child(&1, server), "Added #{server} to the supervision tree")
+  end
+
+  defp update(path, patch, message) do
+    with {:ok, content} <- File.read(path),
+         {:ok, updated} <- patch.(content) do
+      File.write!(path, updated)
+      {:ok, message}
     else
-      :error
+      :not_modified -> :not_modified
+      _ -> :error
     end
   end
 
-  defp do_update_router_exs(content, path) do
-    if String.contains?(content, "Ectomancer.Plug") do
-      :not_modified
-    else
-      updated_content = add_ectomancer_route(content)
+  defp server(opts), do: module_name(opts[:server]) || Project.mcp_module(Project.app_name())
 
-      if updated_content != content do
-        File.write!(path, updated_content)
-        {:ok, "Added MCP route to router"}
-      else
-        :not_modified
-      end
+  defp default_repo do
+    case Project.repos(Project.app_name()) do
+      [repo | _] -> inspect(repo)
+      [] -> "MyApp.Repo"
     end
   end
 
-  defp add_to_deps_section(content) do
-    case Regex.run(~r/defp deps[(]?[)]? do\s+\[(.*?)\]/s, content) do
-      [full_match, deps_content] ->
-        new_deps = deps_content <> "\n      {:ectomancer, \"~> 1.0\"},"
-        String.replace(content, full_match, "defp deps() do\n      [" <> new_deps)
-
-      _ ->
-        content
-    end
-  end
-
-  defp add_ectomancer_config(content) do
-    ectomancer_config = """
-
-    # Ectomancer MCP Server Configuration
-    config :ectomancer,
-      repo: MyApp.Repo
-    """
-
-    content
-    |> String.trim_trailing()
-    |> Kernel.<>(ectomancer_config)
-  end
-
-  defp add_ectomancer_route(content) do
-    route_line = "\n    # Ectomancer MCP\n    forward \"/mcp\", Ectomancer.Plug"
-
-    cond do
-      Regex.match?(~r/forward\s+"/, content) ->
-        Regex.replace(
-          ~r/(forward\s+"[^"]+",\s+[^\n]+)(\n)(?!\s*forward)/,
-          content,
-          "\\1\\2#{route_line}\\2"
-        )
-
-      Regex.match?(~r/pipeline\s+:/, content) ->
-        Regex.replace(
-          ~r/(\n)(\s*pipeline\s+:)/,
-          content,
-          "\\1#{route_line}\\1\\2"
-        )
-
-      true ->
-        Regex.replace(
-          ~r/(\nend\s*)$/,
-          content,
-          "#{route_line}\\1"
-        )
-    end
-  end
+  defp module_name(nil), do: nil
+  defp module_name(name) when is_binary(name), do: name
+  defp module_name(module) when is_atom(module), do: inspect(module)
 end
