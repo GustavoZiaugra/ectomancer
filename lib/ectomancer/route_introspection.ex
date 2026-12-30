@@ -40,8 +40,13 @@ defmodule Ectomancer.RouteIntrospection do
 
   The session is empty and is not kept. Endpoint plugs do not run. The host is
   always `www.example.com`, so routes in a scope for another host are refused. The
-  remote address is `0.0.0.0`. CSRF protection is off, because no browser session is
-  involved.
+  scheme is `http` and the remote address is `0.0.0.0`. CSRF protection is off,
+  because no browser session is involved. The request ends when the MCP call is
+  cancelled.
+
+  Only the pipelines of the router given to `expose_routes/2` run. Routes behind a
+  `forward` are not exposed. If you expose the router they are forwarded to directly,
+  the pipelines around the `forward` do not run, so it must protect itself.
 
   ## The result
 
@@ -71,7 +76,8 @@ defmodule Ectomancer.RouteIntrospection do
     "*" => "call"
   }
 
-  @mutating_http_methods ["POST", "PUT", "PATCH", "DELETE", "*"]
+  # All other methods, also custom ones, count as mutating
+  @read_only_http_methods ["GET", "HEAD", "OPTIONS"]
 
   require Logger
 
@@ -101,26 +107,16 @@ defmodule Ectomancer.RouteIntrospection do
   end
 
   defp parse_segments(segments) do
-    Enum.reduce(segments, {[], []}, fn segment, {static, params} ->
-      cond do
-        String.starts_with?(segment, ":") ->
-          param_name = String.slice(segment, 1..-1//1)
-          {static, [{String.to_atom(param_name), :param} | params]}
+    {static_parts, params} =
+      Enum.reduce(segments, {[], []}, fn segment, {static, params} ->
+        case split_segment(segment) do
+          {:static, text} -> {[text | static], params}
+          {type, "", name} -> {static, [{String.to_atom(name), type} | params]}
+          {type, prefix, name} -> {[prefix | static], [{String.to_atom(name), type} | params]}
+        end
+      end)
 
-        String.starts_with?(segment, "*") ->
-          param_name = String.slice(segment, 1..-1//1)
-          {static, [{String.to_atom(param_name), :glob} | params]}
-
-        String.contains?(segment, ":") ->
-          [static_part, param_part] = String.split(segment, ":")
-          param_name = String.to_atom(param_part)
-          {[static_part | static], [{param_name, :param} | params]}
-
-        true ->
-          {[segment | static], params}
-      end
-    end)
-    |> then(fn {s, p} -> {Enum.reverse(s), Enum.reverse(p)} end)
+    {Enum.reverse(static_parts), Enum.reverse(params)}
   end
 
   @doc """
@@ -157,27 +153,18 @@ defmodule Ectomancer.RouteIntrospection do
   end
 
   defp extract_path_segments(path) do
-    segments = String.split(path, "/", trim: true)
-    has_params = Enum.any?(segments, &has_param?/1)
+    segments = path |> String.split("/", trim: true) |> Enum.map(&split_segment/1)
+    has_params = Enum.any?(segments, &(elem(&1, 0) != :static))
 
     clean_segments =
-      Enum.map(segments, fn segment ->
-        cond do
-          String.starts_with?(segment, ":") -> nil
-          String.starts_with?(segment, "*") -> nil
-          String.contains?(segment, ":") -> String.split(segment, ":") |> hd()
-          true -> segment
-        end
+      Enum.flat_map(segments, fn
+        # An escaped colon or asterisk cannot be part of a module name
+        {:static, text} -> [String.replace(text, [":", "*"], "_")]
+        {_type, "", _name} -> []
+        {_type, prefix, _name} -> [prefix]
       end)
-      |> Enum.reject(&is_nil/1)
 
     {has_params, clean_segments}
-  end
-
-  defp has_param?(segment) do
-    String.starts_with?(segment, ":") or
-      String.starts_with?(segment, "*") or
-      String.contains?(segment, ":")
   end
 
   defp singularize(name) do
@@ -302,12 +289,12 @@ defmodule Ectomancer.RouteIntrospection do
 
   ## Authorization
 
-  Mutating routes (`POST`, `PUT`, `PATCH`, `DELETE`, and catch-all `*`) require
-  effective authorization. At compile time `expose_routes/2` raises if a mutating
+  Mutating routes (`POST`, `PUT`, `PATCH`, `DELETE`, catch-all `*`, and custom
+  methods) require effective authorization. At compile time `expose_routes/2` raises if a mutating
   route is exposed without an `:authorize` option and without an explicit public
   opt-out (`authorize: :none`/`:public`). Authorization inherited from
-  `use Ectomancer, authorize: ...` satisfies the guard. Read-only (`GET`) routes
-  are always allowed; restrict exposure to them with `methods: ["GET"]`. They are
+  `use Ectomancer, authorize: ...` satisfies the guard. Read-only (`GET`, `HEAD`,
+  `OPTIONS`) routes are always allowed; restrict exposure to them with `methods: ["GET"]`. They are
   then protected only by the router's pipelines and the controller's plugs.
 
       expose_routes MyAppWeb.Router, authorize: fn actor, _action -> actor.role == :admin end
@@ -318,7 +305,11 @@ defmodule Ectomancer.RouteIntrospection do
       expose_routes MyAppWeb.Router, authorize: :none
 
   Functions and policy modules receive `:get` for GET, `:create` for POST, `:update`
-  for PUT and PATCH, `:destroy` for DELETE, and `:execute` for catch-all routes.
+  for PUT and PATCH, `:destroy` for DELETE, and `:execute` for all other methods.
+
+  A policy that returns `{:ok, :scoped, fun}` allows only some rows. A route cannot
+  apply that limit, so the call is refused. Pass an `:authorize` option that returns
+  `true` for routes whose controller limits the rows itself.
 
   ## Options
 
@@ -395,7 +386,7 @@ defmodule Ectomancer.RouteIntrospection do
     end
   end
 
-  # Fail closed: routes that mutate (POST/PUT/PATCH/DELETE and catch-all "*")
+  # Fail closed: routes that can mutate (everything but GET, HEAD and OPTIONS)
   # require effective authorization unless the caller explicitly opts in to
   # public access with `authorize: :none`/`:public`.
   defp validate_mutating_authorized!(routes, authorize_raw, global_auth_raw, auth_config) do
@@ -404,7 +395,7 @@ defmodule Ectomancer.RouteIntrospection do
       |> Enum.filter(fn {method, _path, _controller, _action} = route ->
         action = route_action(route)
 
-        method in @mutating_http_methods and
+        method not in @read_only_http_methods and
           is_nil(Ectomancer.Authorization.handler_for(auth_config, action)) and
           not Ectomancer.Authorization.explicitly_public_opt_out?(authorize_raw, action) and
           not Ectomancer.Authorization.explicitly_public_opt_out?(global_auth_raw, action)
@@ -518,14 +509,18 @@ defmodule Ectomancer.RouteIntrospection do
 
     handler =
       quote do
-        fn params, actor ->
-          Ectomancer.RouteIntrospection.execute_route(
-            unquote(router),
-            unquote(route |> Tuple.to_list() |> then(&{:{}, [], &1})),
-            params,
-            actor,
-            unquote(max_response_bytes)
-          )
+        fn
+          params, actor, nil ->
+            Ectomancer.RouteIntrospection.execute_route(
+              unquote(router),
+              unquote(route |> Tuple.to_list() |> then(&{:{}, [], &1})),
+              params,
+              actor,
+              unquote(max_response_bytes)
+            )
+
+          _params, _actor, _scope ->
+            Ectomancer.RouteIntrospection.refuse_scope()
         end
       end
 
@@ -604,6 +599,13 @@ defmodule Ectomancer.RouteIntrospection do
     else
       base
     end
+  end
+
+  @doc false
+  # The policy allows some rows only, and the controller would not know about it.
+  def refuse_scope do
+    {:tool_error,
+     "Unauthorized: the policy limits access to certain rows, which a route tool cannot apply"}
   end
 
   @doc false

@@ -41,8 +41,9 @@ defmodule Ectomancer do
 
         # Mutating routes (POST/PUT/PATCH/DELETE) require authorization:
         expose_routes MyAppWeb.Router,
-          authorize: fn actor, _action -> actor.role == :admin end
-        # Generates: get_users, post_users, get_user, put_user, delete_user, etc.
+          methods: ["POST", "PUT", "PATCH", "DELETE"],
+          authorize: fn actor, _action -> actor != nil && actor.role == :admin end
+        # Generates: post_users, put_user, delete_user, etc.
       end
 
   2. Add to your router:

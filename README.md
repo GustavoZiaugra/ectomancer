@@ -355,8 +355,8 @@ and mount each in the router as shown above.
 > mutating action without either, compilation fails with a clear error — the old
 > behavior silently produced an unauthenticated full-CRUD endpoint.
 >
-> The same guard applies to mutating `expose_routes` routes (`POST`/`PUT`/`PATCH`/
-> `DELETE`) and the mutating `expose_oban_jobs` tools (`retry_job`, `cancel_job`):
+> The same guard applies to mutating `expose_routes` routes (everything except
+> `GET`/`HEAD`/`OPTIONS`) and the mutating `expose_oban_jobs` tools (`retry_job`, `cancel_job`):
 > each requires effective authorization or an explicit `authorize: :none`/`:public`
 > opt-in, enforced at compile time. Read-only route and Oban tools are always allowed.
 
@@ -485,7 +485,8 @@ end
 
 Tools take path parameters by name, query parameters in `query`, and the JSON body
 of `POST`/`PUT`/`PATCH` routes in `body`. They return the status and the response
-body, cut at `max_response_bytes:` (100,000 by default). See
+body, cut at `max_response_bytes:` (100,000 by default). A policy that returns a row
+scope (`{:ok, :scoped, fun}`) refuses route tools, because a route cannot apply it. See
 `Ectomancer.RouteIntrospection` for details.
 
 ### OAuth discovery (claude.ai custom connectors)
