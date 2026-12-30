@@ -451,6 +451,188 @@ defmodule Ectomancer.DataLayerTest do
     end
   end
 
+  defmodule NestedMCP do
+    use Ectomancer, name: "nested", version: "1.0.0"
+    expose(Person, actions: [:create], authorize: :none, associations: true)
+
+    expose(Person,
+      as: :writer,
+      actions: [:create, :update, :batch_create],
+      authorize: :none,
+      associations: [:posts]
+    )
+
+    expose(Category, actions: [:create], authorize: :none, associations: [:children])
+
+    expose(Person,
+      as: :guarded,
+      actions: [:create],
+      authorize: :none,
+      associations: true,
+      except: [:secret, :reviewed],
+      field_authorize: fn _actor, field -> field != :salary end
+    )
+
+    expose(Person,
+      as: :narrow,
+      actions: [:create],
+      authorize: :none,
+      associations: [:posts],
+      only: [:name, :title]
+    )
+  end
+
+  describe "associations:" do
+    test "offers has_many and has_one, and not the other kinds" do
+      assert %{
+               "posts" => %{"type" => "array", "items" => %{"type" => "object"}},
+               "reviewed" => %{"type" => "array"},
+               "profile" => %{"type" => "object"}
+             } = person = properties(NestedMCP, "create_person")
+
+      for name <- ["comments", "groups", "boss"], do: refute(Map.has_key?(person, name))
+
+      writer = properties(NestedMCP, "create_writer")
+      assert Map.has_key?(writer, "posts")
+      refute Map.has_key?(writer, "reviewed")
+      refute Map.has_key?(properties(NestedMCP, "create_guarded"), "reviewed")
+      refute Map.has_key?(properties(NestedMCP, "update_writer"), "posts")
+    end
+
+    test "does not compile with a name that cannot be created with the record" do
+      for name <- [:comments, :boss, :nonsense] do
+        assert_raise ArgumentError, ~r/#{name}/, fn ->
+          Code.eval_quoted(
+            quote do
+              defmodule unquote(Module.concat(__MODULE__, "Bad#{name}")) do
+                use Ectomancer, name: "bad", version: "1.0.0"
+
+                expose(Ectomancer.DataLayerTest.Person,
+                  actions: [:create],
+                  authorize: :none,
+                  associations: [unquote(name)]
+                )
+              end
+            end
+          )
+        end
+      end
+    end
+
+    test "links the records through the association that was named" do
+      assert {:ok, %{"id" => id, "name" => "Ann"}} =
+               call(NestedMCP, "create_person", %{
+                 "name" => "Ann",
+                 "posts" => [%{"title" => "P1", "published_on" => "2020-01-01"}],
+                 "reviewed" => [%{"title" => "R1"}, %{"title" => "R2"}],
+                 "profile" => %{"bio" => "Hi"}
+               })
+
+      assert [
+               %{title: "P1", author_id: ^id, reviewer_id: nil, published_on: ~D[2020-01-01]},
+               %{title: "R1", author_id: nil, reviewer_id: ^id},
+               %{title: "R2", author_id: nil, reviewer_id: ^id}
+             ] = TestRepo.all(Post)
+
+      assert [%{bio: "Hi", person_id: ^id}] = TestRepo.all(Profile)
+
+      assert {:ok, %{"id" => root}} =
+               call(NestedMCP, "create_category", %{
+                 "name" => "root",
+                 "children" => [%{"name" => "kid"}]
+               })
+
+      assert [%{parent_id: nil}, %{name: "kid", parent_id: ^root}] = TestRepo.all(Category)
+    end
+
+    test "writes only what the changeset of the record accepts" do
+      assert {:ok, %{"id" => id}} =
+               call(NestedMCP, "create_person", %{
+                 "name" => "Ann",
+                 "posts" => [
+                   %{
+                     "id" => 77,
+                     "title" => "P1",
+                     "approved" => true,
+                     "author_id" => 99,
+                     "inserted_at" => "2001-01-01T00:00:00",
+                     "comments" => [%{"body" => "x"}]
+                   }
+                 ]
+               })
+
+      assert [%{id: 1, approved: false, author_id: ^id} = post] = TestRepo.all(Post)
+      assert post.inserted_at.year > 2001
+      assert TestRepo.all(Comment) == []
+    end
+
+    test "creates nothing when one of the records is invalid" do
+      assert {:error, %{code: -32_602, data: %{errors: [%{field: "Title"}]}}} =
+               call(NestedMCP, "create_person", %{
+                 "name" => "Ann",
+                 "posts" => [%{"title" => "P1"}, %{"title" => ""}]
+               })
+
+      assert TestRepo.all(Person) == []
+      assert TestRepo.all(Post) == []
+    end
+
+    test "keeps to the field rules inside the records" do
+      assert {:ok, person} =
+               call(NestedMCP, "create_guarded", %{
+                 "name" => "Ann",
+                 "posts" => [%{"title" => "P1", "secret" => "PWN"}],
+                 "profile" => %{"bio" => "Hi", "secret" => "PWN"}
+               })
+
+      refute inspect(person) =~ "PWN"
+      assert [%{title: "P1", secret: nil}] = TestRepo.all(Post)
+      assert [%{bio: "Hi", secret: nil}] = TestRepo.all(Profile)
+
+      assert {:error, %{code: -32_602, message: message}} =
+               call(NestedMCP, "create_guarded", %{
+                 "name" => "Bob",
+                 "posts" => [%{"title" => "P2", "salary" => 9}]
+               })
+
+      assert message =~ "salary"
+      assert [%{name: "Ann"}] = TestRepo.all(Person)
+
+      assert {:ok, _} =
+               call(NestedMCP, "create_narrow", %{
+                 "name" => "Cy",
+                 "posts" => [%{"title" => "P3", "salary" => 9, "secret" => "PWN"}]
+               })
+
+      assert %{salary: nil, secret: nil} = TestRepo.get_by!(Post, title: "P3")
+    end
+
+    test "has no effect on the other tools" do
+      records = [%{"name" => "Ann", "posts" => [%{"title" => "P1"}]}]
+
+      assert {:ok, %{"succeeded" => [_]}} =
+               call(NestedMCP, "batch_create_writers", %{"records" => records})
+
+      args = %{"id" => 1, "name" => "Bo", "posts" => [%{"title" => "P1"}]}
+      assert {:ok, %{"name" => "Bo"}} = call(NestedMCP, "update_writer", args)
+      assert TestRepo.all(Post) == []
+    end
+
+    test "Repo.create accepts the names as atoms and as strings" do
+      associations = [%{field: :posts, cardinality: :many, related: Post, type: :has_many}]
+
+      for attrs <- [
+            %{name: "Ann", posts: [%{title: "P1"}]},
+            %{"name" => "Ann", "posts" => [%{"title" => "P1"}]}
+          ] do
+        assert {:ok, %{id: id}} =
+                 Ectomancer.Repo.create(Person, attrs, associations: associations)
+
+        assert [%{title: "P1"}] = Post |> TestRepo.all() |> Enum.filter(&(&1.author_id == id))
+      end
+    end
+  end
+
   describe "lists" do
     setup do
       for amount <- [1.5, 2.5, 3.5], do: TestRepo.insert!(%Basket{amount: amount, nums: [1]})

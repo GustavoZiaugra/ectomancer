@@ -171,20 +171,15 @@ if Code.ensure_loaded?(Ecto) do
             %{field: atom(), cardinality: atom(), related: module(), type: atom()}
           ]
     def associations_for_create(schema_module) do
-      schema_module.__schema__(:associations)
-      |> Enum.map(fn assoc_field ->
-        assoc = schema_module.__schema__(:association, assoc_field)
-
-        if assoc.type in [:has_many, :has_one] do
-          %{
-            field: assoc_field,
-            cardinality: assoc.cardinality,
-            related: assoc.related,
-            type: assoc.type
-          }
-        end
-      end)
-      |> Enum.reject(&is_nil/1)
+      for name <- schema_module.__schema__(:associations),
+          %Ecto.Association.Has{} = assoc <- [schema_module.__schema__(:association, name)] do
+        %{
+          field: name,
+          cardinality: assoc.cardinality,
+          related: assoc.related,
+          type: if(assoc.cardinality == :many, do: :has_many, else: :has_one)
+        }
+      end
     end
 
     @doc """

@@ -230,7 +230,9 @@ if Code.ensure_loaded?(Ecto) do
           Denied fields are stripped from results, cannot be written or filtered on, and
           are ignored in `order_by`. See `Ectomancer.FieldAuth`
         * `:associations` - Enable nested creation of associated records on `:create`.
-          `true` for all associations, or a list of specific association atoms.
+          `true` for all `has_many` and `has_one` associations, or a list of some of them,
+          such as `[:comments]`. The field rules (`:only`, `:except`, `:field_authorize`)
+          also apply inside the nested records
 
      ## Examples
 
@@ -391,15 +393,29 @@ if Code.ensure_loaded?(Ecto) do
         false ->
           false
 
-        true ->
-          SchemaIntrospection.associations_for_create(schema)
-
-        list when is_list(list) and list != [] ->
-          SchemaIntrospection.associations_for_create(schema)
-          |> Enum.filter(fn assoc -> assoc.field in list end)
-
         [] ->
           false
+
+        names when names == true or is_list(names) ->
+          available = SchemaIntrospection.associations_for_create(schema)
+          validate_associations!(schema, names, available)
+
+          Enum.filter(available, fn %{field: field} ->
+            (names == true or field in names) and field not in (opts[:except] || [])
+          end)
+      end
+    end
+
+    defp validate_associations!(_schema, true, _available), do: :ok
+
+    defp validate_associations!(schema, names, available) do
+      available = Enum.map(available, & &1.field)
+      unknown = names -- available
+
+      if unknown != [] do
+        raise ArgumentError,
+              "`associations:` for #{inspect(schema)} can only name its `has_many` and " <>
+                "`has_one` associations (#{inspect(available)}), got: #{inspect(unknown)}"
       end
     end
 

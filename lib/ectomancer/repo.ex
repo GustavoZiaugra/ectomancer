@@ -202,16 +202,12 @@ if Code.ensure_loaded?(Ecto) do
       Ectomancer.Telemetry.repo_span(:create, schema_module, fn ->
         try do
           with_repo(opts, fn repo ->
-            associations = Keyword.get(opts, :associations, false)
-            struct = struct(schema_module)
-            scope = Keyword.get(opts, :scope)
-
             with {:ok, attrs} <- permitted_attrs(params, schema_module, opts, :creatable) do
-              if associations do
-                create_with_associations(repo, schema_module, struct, attrs, associations, scope)
+              if Keyword.get(opts, :associations) do
+                create_with_associations(repo, schema_module, attrs, opts)
               else
-                changeset = build_create_changeset(schema_module, struct, attrs)
-                insert_and_verify_scope(repo, changeset, schema_module, scope)
+                changeset = build_create_changeset(schema_module, struct(schema_module), attrs)
+                insert_and_verify_scope(repo, changeset, schema_module, Keyword.get(opts, :scope))
               end
             end
           end)
@@ -1004,8 +1000,11 @@ if Code.ensure_loaded?(Ecto) do
     @doc false
     defdelegate parse_int(val), to: Filtering
 
-    defp normalize_params(params, schema_module) do
-      types = SchemaIntrospection.analyze(schema_module).types
+    defp normalize_params(params, schema_module, associations \\ []) do
+      types =
+        associations
+        |> Map.new(&{&1, nil})
+        |> Map.merge(SchemaIntrospection.analyze(schema_module).types)
 
       params
       |> Enum.map(fn
@@ -1027,7 +1026,8 @@ if Code.ensure_loaded?(Ecto) do
     # Attributes that the tool may write. Direct callers of this module do not pass
     # `:access`, so every field of the schema is available to them.
     defp permitted_attrs(params, schema_module, opts, permitted) do
-      attrs = normalize_params(params || %{}, schema_module)
+      associations = if permitted == :creatable, do: association_names(opts), else: []
+      attrs = normalize_params(params || %{}, schema_module, associations)
 
       case Keyword.get(opts, :access) do
         nil -> {:ok, attrs}
@@ -1189,147 +1189,80 @@ if Code.ensure_loaded?(Ecto) do
       end
     end
 
-    defp create_with_associations(repo, schema_module, struct, attrs, associations, scope) do
-      assoc_config_fields = Enum.map(associations, & &1.field)
-      {assoc_attrs, record_attrs} = Map.split(attrs, assoc_config_fields)
-      writable = insertable_fields(schema_module)
+    defp create_with_associations(repo, schema_module, attrs, opts) do
+      {assoc_attrs, record_attrs} = Map.split(attrs, association_names(opts))
+      changeset = build_create_changeset(schema_module, struct(schema_module), record_attrs)
 
       repo.transaction(fn ->
-        run_create_with_associations(
-          repo,
-          schema_module,
-          struct,
-          record_attrs,
-          writable,
-          assoc_attrs,
-          associations,
-          scope
-        )
+        case repo.insert(changeset) do
+          {:ok, record} ->
+            insert_assocs_and_verify(repo, schema_module, record, assoc_attrs, opts)
+
+          {:error, changeset} ->
+            repo.rollback(changeset)
+        end
       end)
-      |> normalize_transaction_result()
     end
 
-    defp run_create_with_associations(
-           repo,
-           schema_module,
-           struct,
-           record_attrs,
-           writable,
-           assoc_attrs,
-           associations,
-           scope
-         ) do
-      changeset = changeset_for(schema_module, struct, record_attrs, writable)
+    defp association_names(opts) do
+      Enum.map(Keyword.get(opts, :associations) || [], & &1.field)
+    end
 
-      case repo.insert(changeset) do
-        {:ok, record} ->
-          insert_assocs_and_verify(repo, schema_module, record, assoc_attrs, associations, scope)
-
-        {:error, changeset} ->
-          repo.rollback(changeset)
+    defp insert_assocs_and_verify(repo, schema_module, record, assoc_attrs, opts) do
+      for assoc <- Keyword.fetch!(opts, :associations),
+          attrs <- nested_records(assoc, Map.get(assoc_attrs, assoc.field)) do
+        insert_child(repo, record, assoc, attrs, opts)
       end
-    end
 
-    defp insert_assocs_and_verify(repo, schema_module, record, assoc_attrs, associations, scope) do
-      record = insert_associations(repo, record, assoc_attrs, associations)
-
-      if visible_under_scope?(repo, schema_module, record, scope) do
+      if visible_under_scope?(repo, schema_module, record, Keyword.get(opts, :scope)) do
         record
       else
         repo.rollback(:scope_violation)
       end
     end
 
-    defp insert_associations(repo, record, assoc_attrs, associations) do
-      with {:ok, _} <- create_nested_assocs(repo, record, assoc_attrs, associations) do
-        record
+    defp nested_records(_assoc, nil), do: []
+    defp nested_records(%{cardinality: :many}, records) when is_list(records), do: records
+    defp nested_records(%{cardinality: :one}, record) when is_map(record), do: [record]
+
+    # Only the link to the parent goes into the struct. Everything that the client sent
+    # has to pass the changeset of the child.
+    defp insert_child(repo, record, assoc, attrs, opts) do
+      {%{__struct__: module} = child, link} = build_child(record, assoc)
+      insertable = insertable_fields(module)
+
+      # As for the parent, a tool does not write generated keys and timestamps
+      generated = if opts[:access], do: module.__schema__(:fields) -- insertable, else: []
+      attrs = attrs |> normalize_params(module) |> Map.drop([link | generated])
+
+      case repo.insert(changeset_for(module, child, attrs, insertable)) do
+        {:ok, _child} -> :ok
+        {:error, changeset} -> repo.rollback(changeset)
       end
     end
 
-    defp normalize_transaction_result({:ok, record}), do: {:ok, record}
-    defp normalize_transaction_result({:error, changeset}), do: {:error, changeset}
+    # The new child, and its field that refers to the parent.
+    defp build_child(%{__struct__: parent} = record, assoc) do
+      case parent.__schema__(:association, assoc.field) do
+        %Ecto.Association.Has{related_key: link} ->
+          {Ecto.build_assoc(record, assoc.field), link}
 
-    defp create_nested_assocs(_repo, record, _assoc_attrs, []), do: {:ok, record}
-
-    defp create_nested_assocs(repo, record, assoc_attrs, [assoc | rest]) do
-      field = assoc.field
-      schema_module = assoc.related
-
-      case Map.get(assoc_attrs, field) do
-        nil ->
-          create_nested_assocs(repo, record, assoc_attrs, rest)
-
-        items when is_list(items) and assoc.cardinality == :many ->
-          insert_many_children(repo, schema_module, record, items, assoc)
-          create_nested_assocs(repo, record, assoc_attrs, rest)
-
-        single when assoc.cardinality == :one ->
-          insert_one_child(repo, schema_module, record, single, assoc)
-          create_nested_assocs(repo, record, assoc_attrs, rest)
+        # A caller of `create/3` can name a field that the parent does not declare. Then
+        # the child has to know the parent.
+        _undeclared ->
+          {link, value} = link_from_child(assoc.related, record)
+          {struct(assoc.related, [{link, value}]), link}
       end
     end
 
-    defp insert_many_children(repo, schema_module, record, items, assoc) do
-      child_fk = child_fk(schema_module, record, assoc)
-      fk_field = if child_fk, do: elem(child_fk, 0)
-      writable = child_writable_fields(schema_module, fk_field)
-
-      Enum.each(items, fn child_attrs ->
-        cast_child = normalize_params(child_attrs, schema_module)
-        cast_child = link_child(cast_child, record, child_fk)
-        child = struct(schema_module, cast_child)
-        child_changeset = changeset_for(schema_module, child, cast_child, writable)
-
-        case repo.insert(child_changeset) do
-          {:ok, _child} -> :ok
-          {:error, child_cs} -> repo.rollback(child_cs)
+    defp link_from_child(schema_module, %{__struct__: parent} = record) do
+      Enum.find_value(schema_module.__schema__(:associations), {nil, nil}, fn name ->
+        case schema_module.__schema__(:association, name) do
+          %{related: ^parent, owner_key: link, related_key: key} -> {link, Map.get(record, key)}
+          _other -> nil
         end
       end)
     end
-
-    defp insert_one_child(repo, schema_module, record, single, assoc) do
-      child_fk = child_fk(schema_module, record, assoc)
-      fk_field = if child_fk, do: elem(child_fk, 0)
-      writable = child_writable_fields(schema_module, fk_field)
-      cast_child = normalize_params(single, schema_module)
-      cast_child = link_child(cast_child, record, child_fk)
-      child = struct(schema_module, cast_child)
-      child_changeset = changeset_for(schema_module, child, cast_child, writable)
-
-      case repo.insert(child_changeset) do
-        {:ok, _child} -> :ok
-        {:error, child_cs} -> repo.rollback(child_cs)
-      end
-    end
-
-    defp child_fk(schema_module, record, _assoc) do
-      schema_module.__schema__(:associations)
-      |> Enum.find_value(fn name ->
-        a = schema_module.__schema__(:association, name)
-        if a.related == record.__struct__, do: a
-      end)
-      |> case do
-        nil -> nil
-        # {child FK field, parent referenced PK field}
-        child_assoc -> {child_assoc.owner_key, child_assoc.related_key}
-      end
-    end
-
-    defp child_writable_fields(schema_module, fk) do
-      (writable_fields(schema_module) ++ [fk])
-      |> Enum.uniq()
-      |> Enum.reject(&is_nil/1)
-    end
-
-    defp link_child(attrs, record, {fk, pk}) do
-      if value = Map.get(record, pk) do
-        Map.put(attrs, fk, value)
-      else
-        attrs
-      end
-    end
-
-    defp link_child(attrs, _record, nil), do: attrs
 
     @doc """
     Validates dynamic include requests against allowed preloadable associations.
