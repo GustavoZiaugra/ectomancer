@@ -147,9 +147,13 @@ This automatically:
 2. Checks for required dependencies (Ecto, Plug)
 3. Discovers Ecto schemas in your project and prompts you to select which to expose
 4. Generates an MCP module (`lib/my_app/mcp.ex`) exposing the selected schemas read-only (`list`/`get` tools); add an `:authorize` option to the generated `expose` calls to enable mutating actions
-5. Configures Ectomancer in `config/config.exs`
-6. Adds the MCP route to your Phoenix router
+5. Configures Ectomancer in `config/config.exs`, with the repo of your project
+6. Adds the route `/mcp` to your Phoenix router
 7. Adds the Anubis supervisor to your application supervision tree
+
+It shows all changes and asks before it writes them. When `ectomancer` is already a
+dependency, run `mix ectomancer.install` instead, or `mix ectomancer.install --dry-run`
+to only see the changes.
 
 ### Option B: Interactive setup
 
@@ -158,6 +162,23 @@ mix ectomancer.setup
 ```
 
 An interactive wizard that does the same as above but runs as a standalone Mix task.
+
+Both installers can run again: they add what is missing, and ask before they replace an
+MCP module that you changed. When they cannot change a file, they print the code that you
+have to add to it.
+
+The generated `list`/`get` tools are public. Add an `:authorize` option or a scope before
+you deploy them (see [Authorization](#authorization)). When you include the Oban bridge,
+its `retry_job` and `cancel_job` tools refuse every call until you replace their rules.
+
+**Umbrella projects:** add `ectomancer` and `plug` to the application that has your
+schemas, and run the installer there (`cd apps/my_app`). It uses the config of the
+umbrella and the router of `apps/my_app_web`.
+
+**To remove Ectomancer,** run `mix ectomancer.teardown`. It takes out the route, the
+supervisor child, the config, the MCP module (with your changes to it) and the
+dependency. While other files still use the MCP module or Ectomancer, it keeps the module
+and the dependency, and lists those files.
 
 ### Option C: Manual setup
 
@@ -503,6 +524,14 @@ always allowed. `retry_job`/`cancel_job` are mutating and require authorization
 
 ```elixir
 expose_oban_jobs(authorize: :none) # public mutation — explicit
+```
+
+`retry_job` and `cancel_job` do what `Oban.retry_all_jobs/2` and `Oban.cancel_job/2` do: a
+discarded job gets another attempt, and a running job is stopped and stays in the database
+as `cancelled`. Pass the name of your Oban instance if it has one:
+
+```elixir
+expose_oban_jobs(name: MyApp.Oban)
 ```
 
 `expose_routes` guards mutating HTTP methods the same way — add `:authorize`,

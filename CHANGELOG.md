@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **`expose_oban_jobs(name: MyApp.Oban)`** for Oban instances with a name.
+- **`mix ectomancer.setup` adds the MCP server to `application.ex`**, as the Igniter
+  installer does. Without it, every request failed.
+- **The installers ask which repo to use** when the project has several, and ask before
+  they replace an MCP module that has other code.
+
 ### Changed
 
 - `param :name, :decimal` in a custom tool also accepts numbers, and its input schema says
@@ -24,6 +32,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Embeds are objects, or arrays of objects, in the input schema of a tool.
 - `associations:` raises at compile time for names that are not `has_many` or `has_one`
   associations of the schema.
+- **The Oban `cancel_job` tool keeps the job as `cancelled`**, as Oban does. It used to
+  delete the row. It returns an error for jobs that are already completed, cancelled or
+  discarded.
+- **The installers and `mix ectomancer.teardown` stop in the root of an umbrella**, and
+  tell you to run them in one of its applications.
+- **`mix ectomancer.setup` and the Igniter installer refuse to touch `lib/my_app/mcp.ex`
+  when it is not an Ectomancer server.**
 
 ### Fixed
 
@@ -77,6 +92,42 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   associations between two schemas, or one that refers to its own schema, the wrong key
   was set. What a client sends for them goes through their `changeset/2` only, and
   `Ectomancer.Repo.create/3` accepts string keys for them.
+#### Installers
+- **The installers work in a new Phoenix project.** They stopped with "Missing required
+  dependencies: ecto, plug", because `mix phx.new` only adds these through `ecto_sql` and
+  `phoenix`.
+- **The generated route works.** It had no `server:`, so every request returned HTTP 500.
+  With the default Phoenix router it was also placed in the `/dev` scope, which does not
+  exist in production, and without one it could be added twice. It is now at `/mcp`,
+  outside of any scope. **If you installed Ectomancer with an earlier version, check your
+  router.**
+- **The config has the repo of your project** instead of `MyApp.Repo`, and stays above
+  `import_config`.
+- **The module compiles when you include the Oban bridge.** Its `retry_job` and
+  `cancel_job` tools refuse every call until you replace their rules.
+- **The module compiles with any namespace.** `my-app` and `My App` become `my_app`.
+- **Two schemas with the same name, such as `Accounts.User` and `Admin.User`, get
+  different tool names.** They used to clash.
+- **The installers find all schemas**: also those that use a shared `MyApp.Schema`, that
+  share a file, or that are nested. The table name is the real one, and embedded schemas
+  are no longer offered.
+- **`mix ectomancer.install --dry-run` does not write files.** All changes of the Igniter
+  installer are now shown before they are applied.
+- **`mix ectomancer.setup` cannot break `mix.exs`.** It dropped the end of the list of
+  dependencies and added version 1.0. Files are only written if they are valid Elixir.
+- **Umbrella projects are supported.** The installers use the config of the umbrella and
+  the router of the web application. Setup says that it is not finished when it could not
+  change a file, and prints the code to add.
+- **`mix ectomancer.teardown` leaves a project that compiles and starts.** It broke the
+  router when the route had options, and left the deleted MCP module in the supervision
+  tree. While other files use the MCP module or Ectomancer, it keeps the module and the
+  dependency, and lists those files.
+#### Oban
+- **The `retry_job` tool runs discarded jobs again.** It reported success, but the job had
+  no attempts left, so Oban never ran it.
+- **The `cancel_job` tool stops a running job.** It reported success while the job ran to
+  its end. Without a running Oban instance on the node it returns an error for such jobs.
+- **The `list_oban_queues` tool includes configured queues without jobs.**
 
 ### Documentation
 
