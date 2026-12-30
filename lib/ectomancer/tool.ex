@@ -734,10 +734,6 @@ else
       {-32_602, "Batch size exceeds maximum of #{limit}", %{max_batch_size: limit}}
     end
 
-    def format_error(_reason) when is_binary(_reason) do
-      {-32_603, "Tool execution failed", %{}}
-    end
-
     def format_error(_reason) do
       {-32_603, "Tool execution failed", %{}}
     end

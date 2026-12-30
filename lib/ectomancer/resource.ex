@@ -298,7 +298,7 @@ defmodule Ectomancer.Resource do
   end
 
   @doc false
-  defdelegate flatten_block_items(items), to: Ectomancer.Tool
+  defdelegate flatten_block_items(items), to: Ectomancer.Prompt
 
   @doc false
   defdelegate parse_authorize_handler(handler), to: Ectomancer.Authorization, as: :parse_handler
