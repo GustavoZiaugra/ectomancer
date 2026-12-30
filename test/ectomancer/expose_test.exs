@@ -18,6 +18,15 @@ defmodule Ectomancer.ExposeTest do
     end
   end
 
+  defmodule SoftDeletableSchema do
+    use Ecto.Schema
+
+    schema "soft_deletables" do
+      field(:name, :string)
+      field(:deleted_at, :naive_datetime)
+    end
+  end
+
   defmodule TestMCP do
     use Ectomancer, name: "test-mcp", version: "1.0.0"
 
@@ -179,10 +188,15 @@ defmodule Ectomancer.ExposeTest do
     test "soft_delete with custom field generates valid tools" do
       defmodule SoftDeleteFieldMCP do
         use Ectomancer, name: "sdfield-mcp", version: "1.0.0"
-        expose(TestUserSchema, actions: [:list], soft_delete: :deleted_at, authorize: :none)
+
+        expose(SoftDeletableSchema,
+          actions: [:list],
+          soft_delete: :deleted_at,
+          authorize: :none
+        )
       end
 
-      assert Code.ensure_loaded?(SoftDeleteFieldMCP.Tool.ListTestUserSchemas)
+      assert Code.ensure_loaded?(SoftDeleteFieldMCP.Tool.ListSoftDeletableSchemas)
     end
 
     test "expose with :as option generates aliased tools" do
@@ -321,7 +335,7 @@ defmodule Ectomancer.ExposeTest do
         Code.eval_string("""
         defmodule NoAuthRestoreMCP do
           use Ectomancer, name: "no-auth-restore-mcp", version: "1.0.0"
-          expose(Ectomancer.ExposeTest.TestUserSchema, actions: [:list], soft_delete: :deleted_at)
+          expose(Ectomancer.ExposeTest.SoftDeletableSchema, actions: [:list], soft_delete: :deleted_at)
         end
         """)
       end
@@ -454,14 +468,14 @@ defmodule Ectomancer.ExposeTest do
       defmodule ReadonlySoftDeleteMCP do
         use Ectomancer, name: "readonly-soft-delete-mcp", version: "1.0.0"
 
-        expose(TestUserSchema, readonly: true, soft_delete: :deleted_at)
+        expose(SoftDeletableSchema, readonly: true, soft_delete: :deleted_at)
       end
 
       tools = ReadonlySoftDeleteMCP.__components__(:tool)
       tool_names = Enum.map(tools, & &1.name)
 
-      assert "list_test_user_schemas" in tool_names
-      refute "restore_test_user_schema" in tool_names
+      assert "list_soft_deletable_schemas" in tool_names
+      refute "restore_soft_deletable_schema" in tool_names
     end
   end
 

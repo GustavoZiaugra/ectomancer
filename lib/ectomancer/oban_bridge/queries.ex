@@ -4,6 +4,8 @@ if Code.ensure_loaded?(Oban) do
 
     import Ecto.Query
 
+    alias Ectomancer.Repo.Filtering
+
     require Logger
 
     def list_queues do
@@ -119,7 +121,7 @@ if Code.ensure_loaded?(Oban) do
         query =
           query
           |> order_by([j], desc: j.attempted_at)
-          |> limit(^Map.get(filters, :limit, 100))
+          |> limit(^Filtering.clamp_limit(filters[:limit]))
 
         jobs = repo_all(query)
 

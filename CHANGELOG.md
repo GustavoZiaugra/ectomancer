@@ -50,6 +50,25 @@ your server.
   apply.** An invalid limit raises when the application starts.
 - **Exceptions in a custom resource are no longer sent to the client.** The client gets
   `Resource read failed`, and the exception is logged.
+- `only:`/`except:` and `field_authorize:` now both apply when they are used
+  together. Before, `field_authorize:` turned the other options off for results.
+  `only:` and `except:` can be combined as well.
+- `field_authorize:` applies to batch results, embeds, and preloaded associations.
+- Fields hidden with `only:` or `except:` are left out of validation errors and of
+  the input that batch tools echo.
+- `batch_create` and `batch_update` write the same fields as `create` and `update`.
+  Hidden and unknown fields are dropped, also inside embeds.
+- Fields that `field_authorize:` denies to the actor cannot be used in filters or
+  written.
+- A filter that cannot be applied returns an error. It used to be ignored, so the
+  tool returned rows that the caller had asked to leave out.
+- `limit` and `offset` are never negative, and `max_limit` and `batch_size` fall
+  back to 100 when they are not a valid number. The limit of the Oban tool
+  `list_stuck_jobs` follows `max_limit`.
+- `soft_delete:` no longer compiles when the schema has no field that soft delete can
+  use. `destroy` used to delete such rows for good.
+- `field_authorize:` must be a function with two arguments, and `only:`/`except:` lists
+  of atoms. Other values used to be ignored; now they do not compile.
 
 ### Changed
 
@@ -64,8 +83,24 @@ your server.
   apply it. It used to crash.
 - `Ectomancer.RateLimiter.init/0` no longer creates the table itself. The `:ectomancer`
   application does when it starts.
+- Clients get an error when they write or filter on a field that `field_authorize:`
+  denies, and when they send a `list` tool an argument it does not have. The input
+  schema of `list` tools says so with `"additionalProperties": false`.
+- `field_authorize:` callbacks are also asked about fields of embeds and preloaded
+  associations. A callback that only allows certain names has to include theirs.
+- `batch_create` and `batch_update` no longer write timestamps or generated primary
+  keys that a client sends.
+- `Ectomancer.Repo.list/3` returns `{:error, {:invalid_filter, name}}` for unknown
+  filters and unsupported values.
+- `Ectomancer.FieldAuth.filter_fields/3` and `field_allowed?/3` raise when the callback
+  is not a function with two arguments, and leave out `__meta__`.
 
 ### Fixed
+
+- Embeds and preloaded associations are no longer emptied or removed from results by
+  `only:` and `except:`. With `only:`, associated records show the fields whose names
+  are in the list.
+- Filters on fields whose names end like an operator, such as `logged_in`, work.
 
 - `Ectomancer.Plug.WebSocket` answers messages it cannot accept with JSON-RPC
   errors that carry the request `id`: `-32601` for an unknown method, `-32600` for

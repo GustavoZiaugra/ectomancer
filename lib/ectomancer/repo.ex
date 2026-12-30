@@ -40,6 +40,7 @@ if Code.ensure_loaded?(Ecto) do
     and all of the caller's writes are rolled back.
     """
 
+    alias Ectomancer.FieldAccess
     alias Ectomancer.Repo.Filtering
     alias Ectomancer.SchemaIntrospection
 
@@ -77,6 +78,9 @@ if Code.ensure_loaded?(Ecto) do
       * `params` - Map of filter parameters (optional)
       * `opts` - Options including pagination
 
+    Returns `{:error, {:invalid_filter, name}}` when a filter names an unknown field
+    or has a value that its operator does not support, such as a string for `_in`.
+
     ## Examples
 
         list(MyApp.Accounts.User, %{"email" => "test@example.com"}, limit: 10)
@@ -89,50 +93,20 @@ if Code.ensure_loaded?(Ecto) do
             introspection = SchemaIntrospection.analyze(schema_module)
             {meta_params, filter_params} = Filtering.extract_meta_params(params)
 
-            base_query =
-              schema_module
-              |> Filtering.build_filter_query(filter_params, introspection.fields)
+            access =
+              Keyword.get(opts, :access) ||
+                %FieldAccess{exposed: introspection.fields, filterable: introspection.fields}
+
+            with {:ok, query} <-
+                   Filtering.build_filter_query(schema_module, filter_params, access) do
+              query
               |> Filtering.apply_scope(Keyword.get(opts, :scope))
               |> Filtering.apply_soft_delete_filter(schema_module, meta_params)
               |> Filtering.apply_ordering(
                 meta_params,
                 Keyword.get(opts, :orderable, introspection.fields)
               )
-
-            has_explicit_limit =
-              Map.has_key?(meta_params, "limit") or Keyword.has_key?(opts, :limit)
-
-            if has_explicit_limit do
-              limit_val =
-                Filtering.parse_int(Map.get(meta_params, "limit")) ||
-                  Keyword.get(opts, :limit, 100)
-
-              effective_limit = min(limit_val, Filtering.max_limit())
-
-              offset_val =
-                Filtering.parse_int(Map.get(meta_params, "offset")) ||
-                  Keyword.get(opts, :offset, 0)
-
-              paginated_query = Filtering.apply_pagination(base_query, meta_params, opts)
-              results = repo.all(paginated_query)
-              results = maybe_preload(repo, results, opts)
-
-              total = repo.aggregate(base_query, :count)
-
-              {:ok,
-               %{
-                 data: results,
-                 pagination: %{
-                   total: total,
-                   limit: effective_limit,
-                   offset: offset_val,
-                   has_more: offset_val + effective_limit < total
-                 }
-               }}
-            else
-              query = Filtering.apply_pagination(base_query, meta_params, opts)
-              results = repo.all(query)
-              {:ok, maybe_preload(repo, results, opts)}
+              |> list_page(repo, meta_params, opts)
             end
           end)
         rescue
@@ -140,6 +114,29 @@ if Code.ensure_loaded?(Ecto) do
             handle_repo_rescue(:list, e, __STACKTRACE__)
         end
       end)
+    end
+
+    defp list_page(base_query, repo, meta_params, opts) do
+      {limit, offset} = page = Filtering.pagination(meta_params, opts)
+      results = base_query |> Filtering.apply_pagination(page) |> repo.all()
+      results = maybe_preload(repo, results, opts)
+
+      if Map.has_key?(meta_params, "limit") or Keyword.has_key?(opts, :limit) do
+        total = repo.aggregate(base_query, :count)
+
+        {:ok,
+         %{
+           data: results,
+           pagination: %{
+             total: total,
+             limit: limit,
+             offset: offset,
+             has_more: offset + limit < total
+           }
+         }}
+      else
+        {:ok, results}
+      end
     end
 
     @doc """
@@ -207,16 +204,15 @@ if Code.ensure_loaded?(Ecto) do
           with_repo(opts, fn repo ->
             associations = Keyword.get(opts, :associations, false)
             struct = struct(schema_module)
-            attrs = normalize_params(params || %{}, schema_module)
             scope = Keyword.get(opts, :scope)
 
-            if associations do
-              create_with_associations(repo, schema_module, struct, attrs, associations, scope)
-            else
-              changeset =
-                changeset_for(schema_module, struct, attrs, writable_fields(schema_module))
-
-              insert_and_verify_scope(repo, changeset, schema_module, scope)
+            with {:ok, attrs} <- permitted_attrs(params, schema_module, opts, :creatable) do
+              if associations do
+                create_with_associations(repo, schema_module, struct, attrs, associations, scope)
+              else
+                changeset = build_create_changeset(schema_module, struct, attrs)
+                insert_and_verify_scope(repo, changeset, schema_module, scope)
+              end
             end
           end)
         rescue
@@ -245,12 +241,13 @@ if Code.ensure_loaded?(Ecto) do
           with {:ok, repo} <- get_repo(opts),
                {:ok, pk_fields, pk_values} <-
                  extract_pk_for_mutation(schema_module, params || %{}),
+               {:ok, attrs} <- permitted_attrs(params, schema_module, opts, :writable),
                {:ok, record} <- fetch_single_record(repo, schema_module, pk_values, opts) do
             perform_update(
               repo,
               schema_module,
               record,
-              params || %{},
+              attrs,
               pk_fields,
               Keyword.get(opts, :scope)
             )
@@ -318,8 +315,8 @@ if Code.ensure_loaded?(Ecto) do
     def upsert(schema_module, params, opts \\ []) do
       Ectomancer.Telemetry.repo_span(:upsert, schema_module, fn ->
         try do
-          with {:ok, repo} <- get_repo(opts) do
-            attrs = normalize_params(params || %{}, schema_module)
+          with {:ok, repo} <- get_repo(opts),
+               {:ok, attrs} <- permitted_attrs(params, schema_module, opts, :creatable) do
             do_upsert(repo, schema_module, attrs, opts)
           end
         rescue
@@ -490,7 +487,7 @@ if Code.ensure_loaded?(Ecto) do
       Ectomancer.Telemetry.repo_span(:batch_create, schema_module, fn ->
         try do
           records = batch_entries(params, :records)
-          batch_size = Keyword.get(opts, :batch_size, 100)
+          batch_size = Filtering.valid_limit(Keyword.get(opts, :batch_size))
 
           if length(records) > batch_size do
             {:error, {:batch_size_exceeded, batch_size}}
@@ -533,7 +530,7 @@ if Code.ensure_loaded?(Ecto) do
       Ectomancer.Telemetry.repo_span(:batch_update, schema_module, fn ->
         try do
           records = batch_entries(params, :records)
-          batch_size = Keyword.get(opts, :batch_size, 100)
+          batch_size = Filtering.valid_limit(Keyword.get(opts, :batch_size))
 
           if length(records) > batch_size do
             {:error, {:batch_size_exceeded, batch_size}}
@@ -575,7 +572,7 @@ if Code.ensure_loaded?(Ecto) do
           ids = batch_entries(params, :ids)
           records = batch_entries(params, :records)
           items = if records != [], do: records, else: ids
-          batch_size = Keyword.get(opts, :batch_size, 100)
+          batch_size = Filtering.valid_limit(Keyword.get(opts, :batch_size))
 
           if length(items) > batch_size do
             {:error, {:batch_size_exceeded, batch_size}}
@@ -600,9 +597,14 @@ if Code.ensure_loaded?(Ecto) do
     end
 
     defp perform_batch_create(repo, schema_module, attrs, opts) do
-      struct = struct(schema_module)
-      attrs = normalize_params(attrs, schema_module)
-      changeset = build_create_changeset(schema_module, struct, attrs)
+      case permitted_attrs(attrs, schema_module, opts, :creatable) do
+        {:ok, attrs} -> insert_batch_record(repo, schema_module, attrs, opts)
+        {:error, reason} -> {:error, attrs, reason}
+      end
+    end
+
+    defp insert_batch_record(repo, schema_module, attrs, opts) do
+      changeset = build_create_changeset(schema_module, struct(schema_module), attrs)
 
       case repo.insert(changeset, mode: :savepoint) do
         {:ok, record} -> verify_batch_create(repo, schema_module, record, attrs, opts)
@@ -692,16 +694,16 @@ if Code.ensure_loaded?(Ecto) do
       pk_fields = SchemaIntrospection.analyze(schema_module).primary_key
       pk_values = extract_pk_values(record_attrs, pk_fields, schema_module)
 
-      case pk_values do
-        {:error, reason} ->
-          {:error, record_attrs, reason}
-
-        {:ok, pk_values} ->
-          update_record_by_pk(repo, schema_module, pk_values, record_attrs, pk_fields, opts)
+      with {:ok, pk_values} <- pk_values,
+           {:ok, attrs} <- permitted_attrs(record_attrs, schema_module, opts, :writable) do
+        attrs = Map.drop(attrs, pk_fields)
+        update_record_by_pk(repo, schema_module, pk_values, record_attrs, attrs, opts)
+      else
+        {:error, reason} -> {:error, record_attrs, reason}
       end
     end
 
-    defp update_record_by_pk(repo, schema_module, pk_values, record_attrs, pk_fields, opts) do
+    defp update_record_by_pk(repo, schema_module, pk_values, record_attrs, update_attrs, opts) do
       scope = Keyword.get(opts, :scope)
 
       query =
@@ -714,17 +716,12 @@ if Code.ensure_loaded?(Ecto) do
           {:error, record_attrs, :not_found}
 
         record ->
-          apply_batch_update(repo, schema_module, record, record_attrs, pk_fields, scope)
+          apply_batch_update(repo, schema_module, record, record_attrs, update_attrs, scope)
       end
     end
 
-    defp apply_batch_update(repo, schema_module, record, record_attrs, pk_fields, scope) do
-      update_attrs =
-        record_attrs
-        |> normalize_params(schema_module)
-        |> Enum.reject(fn {k, _v} -> k in pk_fields end)
-        |> Enum.into(%{})
-
+    defp apply_batch_update(repo, schema_module, record, record_attrs, update_attrs, scope) do
+      pk_fields = SchemaIntrospection.analyze(schema_module).primary_key
       changeset = build_changeset(schema_module, record, update_attrs, pk_fields)
 
       # Snapshot every field the changeset actually changes, not just the
@@ -818,6 +815,10 @@ if Code.ensure_loaded?(Ecto) do
     # to a plain map so batch results can be returned to the client.
     defp format_batch_errors(%Ecto.Changeset{} = changeset) do
       Ectomancer.Tool.map_changeset_errors(changeset)
+    end
+
+    defp format_batch_errors({:field_not_allowed, field}) do
+      %{base: ["#{field} is not available"]}
     end
 
     defp format_batch_errors(reason), do: reason
@@ -954,19 +955,10 @@ if Code.ensure_loaded?(Ecto) do
       end
     end
 
-    defp perform_update(repo, schema_module, record, params, pk_fields, scope) do
-      update_attrs =
-        params
-        |> normalize_params(schema_module)
-        |> Enum.reject(fn {k, _v} -> k in pk_fields end)
-        |> Enum.into(%{})
+    defp perform_update(repo, schema_module, record, attrs, pk_fields, scope) do
+      changeset =
+        build_changeset(schema_module, record, Map.drop(attrs, pk_fields), pk_fields)
 
-      writable =
-        schema_module
-        |> writable_fields()
-        |> Enum.reject(fn f -> f in pk_fields end)
-
-      changeset = changeset_for(schema_module, record, update_attrs, writable)
       update_and_verify_scope(repo, changeset, schema_module, scope)
     end
 
@@ -1020,6 +1012,17 @@ if Code.ensure_loaded?(Ecto) do
       end)
       |> Enum.reject(&is_nil/1)
       |> Enum.into(%{})
+    end
+
+    # Attributes that the tool may write. Direct callers of this module do not pass
+    # `:access`, so every field of the schema is available to them.
+    defp permitted_attrs(params, schema_module, opts, permitted) do
+      attrs = normalize_params(params || %{}, schema_module)
+
+      case Keyword.get(opts, :access) do
+        nil -> {:ok, attrs}
+        access -> FieldAccess.permit(access, attrs, Map.fetch!(access, permitted))
+      end
     end
 
     @doc false

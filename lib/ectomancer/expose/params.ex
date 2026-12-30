@@ -35,6 +35,7 @@ if Code.ensure_loaded?(Ecto) do
       meta_params =
         if config.soft_delete do
           quote do
+            reject_unknown_params()
             param(:order_by, :string)
             param(:order_dir, :string)
             param(:limit, :integer)
@@ -44,6 +45,7 @@ if Code.ensure_loaded?(Ecto) do
           end
         else
           quote do
+            reject_unknown_params()
             param(:order_by, :string)
             param(:order_dir, :string)
             param(:limit, :integer)

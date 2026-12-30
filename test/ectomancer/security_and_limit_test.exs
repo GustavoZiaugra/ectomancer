@@ -52,7 +52,7 @@ defmodule Ectomancer.SecurityAndLimitTest do
       probe = "ectomancer_fk_#{System.unique_integer([:positive])}"
       insert!(Item, %{name: "A", price: 1})
 
-      assert {:ok, _} = Repo.list(Item, %{probe => "x"})
+      assert {:error, {:invalid_filter, ^probe}} = Repo.list(Item, %{probe => "x"})
       assert_raise ArgumentError, fn -> String.to_existing_atom(probe) end
     end
 
@@ -60,7 +60,7 @@ defmodule Ectomancer.SecurityAndLimitTest do
       probe = "ectomancer_fk_gt_#{System.unique_integer([:positive])}"
       insert!(Item, %{name: "A", price: 1})
 
-      assert {:ok, _} = Repo.list(Item, %{probe => 5})
+      assert {:error, {:invalid_filter, ^probe}} = Repo.list(Item, %{probe => 5})
       assert_raise ArgumentError, fn -> String.to_existing_atom(probe) end
     end
 

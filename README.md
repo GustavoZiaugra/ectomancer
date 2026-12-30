@@ -520,6 +520,8 @@ the ceiling globally:
 config :ectomancer, max_limit: 500
 ```
 
+A negative `limit` or `offset` counts as `0`.
+
 The effective limit is always reported in the `pagination` metadata of a
 paginated `list` response, so clients can see when a request was clamped.
 
@@ -657,8 +659,9 @@ expose MyApp.Accounts.Workspace,
 ### Field filtering on results
 
 `only:` and `except:` control which fields are exposed. In addition to shaping
-input params, they now also **redact read results** — excluded fields are stripped
-from every row returned by `list`, `get`, and batch tools:
+input params, they also **redact results** — excluded fields are stripped from
+every row that a tool returns, and from validation errors and the input that batch
+tools echo. They cannot be written with any tool either:
 
 ```elixir
 # password_hash will never appear in tool output, only in params it is omitted
@@ -681,7 +684,24 @@ expose MyApp.Accounts.User,
 ```
 
 Fields denied to the current actor are stripped from results **and** excluded
-from the `order_by` allowlist.
+from the `order_by` allowlist. Writing them or using them in a filter returns an
+error.
+
+The options can be combined: a field is shown only when all of them allow it.
+Preloaded associations and embeds follow the same rules by field name:
+
+- a name in `except:` is also hidden in embeds and associated records
+- with `only:`, an associated record shows just the fields whose names are in the
+  list, for example `only: [:id, :name, :title], preload: [:posts]`; an embed in
+  the list is shown whole
+- `field_authorize:` is asked about the fields of nested records too
+
+### List filters
+
+`list` tools accept their documented parameters only. An unknown filter, or a value
+that the operator does not support, returns an error instead of unfiltered rows.
+When a field has a name that ends like an operator, such as `logged_in`, the exact
+field name is used first.
 
 ## Batch operations
 
