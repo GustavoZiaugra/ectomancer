@@ -225,8 +225,11 @@ defmodule Mix.Tasks.Ectomancer.Setup do
   def manual_steps(results, repo, server) do
     steps = [
       {:mix_exs, "the deps in mix.exs", Patches.dependency_code()},
-      {:config_exs, "config/config.exs", Patches.config_code(repo || "MyApp.Repo")},
-      {:router_exs, "your Phoenix router, outside of any scope", Patches.route_code(server)},
+      {:config_exs, "config/config.exs, in place of any other repo for Ectomancer",
+       Patches.config_code(repo || "MyApp.Repo")},
+      {:router_exs,
+       "your Phoenix router, outside of any scope, in place of any other route for Ectomancer",
+       Patches.route_code(server)},
       {:application_ex, "the children in your application.ex, before the endpoint",
        Patches.child_code(server)}
     ]

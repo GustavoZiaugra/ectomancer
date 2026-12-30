@@ -258,8 +258,38 @@ defmodule Ectomancer.DataLayerTest do
     end
   end
 
+  # `price` and `prices` have a type of their own, `scores` a typed map.
+  defmodule Sheet do
+    use Ecto.Schema
+
+    schema "dl_sheets" do
+      field(:price, :decimal)
+      field(:prices, {:array, :decimal})
+      field(:scores, {:map, :integer})
+    end
+  end
+
+  # The changeset does not know about soft delete.
+  defmodule Note do
+    use Ecto.Schema
+
+    schema "dl_notes" do
+      field(:title, :string)
+      field(:body, :string)
+      field(:deleted_at, :utc_datetime)
+    end
+
+    def changeset(note, attrs) do
+      note
+      |> Ecto.Changeset.cast(attrs, [:title, :body])
+      |> Ecto.Changeset.validate_length(:body, max: 5)
+    end
+  end
+
   @moduletag schemas: [
                Product,
+               Sheet,
+               Note,
                TrashUtc,
                TrashUtcUsec,
                TrashNaive,
@@ -291,6 +321,18 @@ defmodule Ectomancer.DataLayerTest do
       except: [:secret, :status],
       field_authorize: fn _actor, field -> field != :cost end
     )
+
+    expose(Note,
+      actions: [:upsert, :list, :destroy, :restore],
+      authorize: :none,
+      conflict_target: :title,
+      soft_delete: true
+    )
+  end
+
+  defmodule SheetMCP do
+    use Ectomancer, name: "sheets", version: "1.0.0"
+    expose(Sheet, actions: [:list, :create, :update], authorize: :none)
   end
 
   defmodule TrashMCP do
@@ -420,6 +462,66 @@ defmodule Ectomancer.DataLayerTest do
 
       assert {:error, %{code: -32_602}} =
                call(UpsertMCP, "upsert_guarded", %{"sku" => "a", "cost" => 1})
+    end
+
+    test "restores a soft-deleted record whose changeset does not cast the field" do
+      TestRepo.insert!(%Note{title: "a", body: "old", deleted_at: ~U[2026-01-01 00:00:00Z]})
+
+      assert {:error, %{code: -32_602}} =
+               call(UpsertMCP, "upsert_note", %{"title" => "a", "body" => "too long"})
+
+      assert {:ok, []} = call(UpsertMCP, "list_notes", %{})
+
+      assert {:ok, %{"record" => %{"deleted_at" => nil, "body" => "new"}, "status" => "updated"}} =
+               call(UpsertMCP, "upsert_note", %{"title" => "a", "body" => "new"})
+
+      assert {:ok, [%{"id" => 1, "body" => "new"}]} = call(UpsertMCP, "list_notes", %{})
+    end
+
+    test "a restore action that is also listed gives one tool" do
+      names = for tool <- UpsertMCP.__components__(:tool), do: tool.name
+      assert Enum.count(names, &(&1 == "restore_note")) == 1
+    end
+  end
+
+  describe "typed fields" do
+    test "lists of decimals accept numbers and numeric strings, and keep all digits" do
+      assert {:ok, %{"prices" => ["1", "2.5", "0.12345678901234567890"]}} =
+               call(SheetMCP, "create_sheet", %{
+                 "price" => 10,
+                 "prices" => [1, 2.5, "0.12345678901234567890"]
+               })
+
+      TestRepo.insert!(%Sheet{price: Decimal.new(11)})
+
+      for prices <- [[10], ["10.0"], [10.0, 3]] do
+        assert {:ok, [%{"id" => 1}]} =
+                 call(SheetMCP, "list_sheets", %{"price_in" => prices})
+      end
+
+      for wrong <- ["x", "NaN", true] do
+        assert {:error, %{code: -32_602}} =
+                 call(SheetMCP, "create_sheet", %{"prices" => [wrong]})
+      end
+
+      assert properties(SheetMCP, "create_sheet")["prices"]["items"] == %{"type" => "number"}
+    end
+
+    test "null clears decimal fields and lists" do
+      TestRepo.insert!(%Sheet{price: Decimal.new(1), prices: [Decimal.new(2)]})
+
+      assert {:ok, %{"price" => nil, "prices" => nil}} =
+               call(SheetMCP, "update_sheet", %{"id" => 1, "price" => nil, "prices" => nil})
+    end
+
+    test "maps with a value type are objects" do
+      assert properties(SheetMCP, "create_sheet")["scores"] == %{"type" => "object"}
+
+      assert {:ok, %{"scores" => %{"a" => 1}}} =
+               call(SheetMCP, "create_sheet", %{"scores" => %{"a" => 1}})
+
+      assert {:error, %{code: -32_602, message: "Invalid value for field(s)"}} =
+               call(SheetMCP, "create_sheet", %{"scores" => %{"a" => "x"}})
     end
   end
 

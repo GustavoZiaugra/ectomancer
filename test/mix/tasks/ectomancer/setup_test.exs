@@ -206,7 +206,8 @@ end))
       results = %{mix_exs: nil, config_exs: :error, router_exs: nil, application_ex: :error}
 
       assert [
-               {"config/config.exs", "config :ectomancer,\n  repo: A.Repo"},
+               {"config/config.exs, in place of any other repo for Ectomancer",
+                "config :ectomancer,\n  repo: A.Repo"},
                {_, "forward \"/mcp\", Ectomancer.Plug, server: A.MCP"},
                {_, "{A.MCP, transport: {:streamable_http, start: true}}"}
              ] = steps = Setup.manual_steps(results, "A.Repo", "A.MCP")
