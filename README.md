@@ -696,6 +696,10 @@ Preloaded associations and embeds follow the same rules by field name:
   the list is shown whole
 - `field_authorize:` is asked about the fields of nested records too
 
+A field with a custom Ecto type is one value to these rules. When the type loads an
+embedded schema, results hide its fields like those of an embed, but a client that may
+write the field can set everything the type's `cast/1` accepts.
+
 ### List filters
 
 `list` tools accept their documented parameters only. An unknown filter, or a value

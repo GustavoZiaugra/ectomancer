@@ -29,6 +29,8 @@ defmodule Ectomancer.FieldProtectionTest do
   """
   use Ectomancer.DataCase
 
+  import Ecto.Query, only: [select: 3]
+
   alias Anubis.Server.Frame
   alias Anubis.Server.Handlers.Tools
   alias Ectomancer.TestRepo
@@ -128,7 +130,61 @@ defmodule Ectomancer.FieldProtectionTest do
     end
   end
 
-  @moduletag schemas: [User, Post, Account, Country]
+  # A field that holds an embedded schema without being an embed.
+  defmodule AddressType do
+    use Ecto.Type
+
+    def type, do: :map
+    def cast(%Address{} = address), do: {:ok, address}
+    def cast(_), do: :error
+    def load(map), do: {:ok, %Address{street: map["street"], secret: map["secret"]}}
+    def dump(address), do: {:ok, %{"street" => address.street, "secret" => address.secret}}
+  end
+
+  # `tags` is a hidden field here, and an association of the preloaded orders.
+  defmodule Customer do
+    use Ecto.Schema
+
+    schema "fp_customers" do
+      field(:name, :string)
+      field(:tags, :string)
+      field(:secret, :string)
+      field(:password, :string, virtual: true)
+      field(:contact, AddressType)
+      has_many(:orders, Ectomancer.FieldProtectionTest.Order)
+    end
+
+    def changeset(customer, attrs) do
+      changeset = Ecto.Changeset.cast(customer, attrs, [:name, :secret])
+
+      case Ecto.Changeset.get_field(changeset, :name) do
+        "orders" -> Ecto.Changeset.add_error(changeset, :orders, "are still open")
+        "password" -> Ecto.Changeset.add_error(changeset, :password, "can't be blank")
+        _ -> changeset
+      end
+    end
+  end
+
+  defmodule Order do
+    use Ecto.Schema
+
+    schema "fp_orders" do
+      field(:title, :string)
+      belongs_to(:customer, Customer)
+      has_many(:tags, Ectomancer.FieldProtectionTest.Tag)
+    end
+  end
+
+  defmodule Tag do
+    use Ecto.Schema
+
+    schema "fp_tags" do
+      field(:label, :string)
+      belongs_to(:order, Order)
+    end
+  end
+
+  @moduletag schemas: [User, Post, Account, Country, Customer, Order, Tag]
 
   defmodule Rules do
     def salary(actor, field), do: field != :salary or actor.role == :admin
@@ -440,6 +496,28 @@ defmodule Ectomancer.FieldProtectionTest do
       assert [%{salary: 100}] = TestRepo.get(Account, 1).others
     end
 
+    test "hidden fields cannot be written with records in a map" do
+      # Ecto takes the values as the records and ignores keys that are not numbers.
+      for key <- ["0", "x", "street"] do
+        others = %{key => %{"street" => "Elm", "secret" => "PWN"}}
+        records = [%{"id" => 1, "others" => others}]
+
+        assert {:ok, %{"succeeded" => [_]}} =
+                 call(server(:ExceptMCP), "batch_update_accounts", %{"records" => records})
+
+        assert [%{street: "Elm", secret: nil}] = TestRepo.get(Account, 1).others
+
+        others = %{key => %{"street" => "Oak", "salary" => 999}}
+        records = [%{"id" => 1, "others" => others}]
+
+        assert {:ok, %{"succeeded" => [], "failed" => [failed]}} =
+                 call(server(:BothMCP), "batch_update_accounts", %{"records" => records})
+
+        assert failed["input"] == %{"id" => 1, "others" => %{key => %{"street" => "Oak"}}}
+        assert [%{street: "Elm", salary: nil}] = TestRepo.get(Account, 1).others
+      end
+    end
+
     test "errors inside an embed leave out hidden fields" do
       records = [%{"id" => 1, "address" => %{"street" => "E"}}]
 
@@ -523,6 +601,57 @@ defmodule Ectomancer.FieldProtectionTest do
 
       assert {:ok, %{"posts" => [%{"salary" => 5}], "salary" => 100}} =
                call(PreloadAuthMCP, "get_user", %{"id" => 1}, @admin)
+    end
+  end
+
+  defmodule CustomerMCP do
+    use Ectomancer, name: "customer", version: "1.0.0"
+
+    expose(Customer, as: :nested, only: [:id, :name, :contact], preload: [orders: :tags])
+
+    expose(Customer,
+      as: :plain,
+      except: [:secret],
+      field_authorize: fn _actor, field -> field != :tags end,
+      scope: fn query, _actor -> select(query, [c], map(c, [:id, :name, :secret, :tags])) end
+    )
+
+    expose(Customer, as: :writer, actions: [:create], authorize: :none, except: [:secret])
+  end
+
+  describe "a schema with other kinds of fields" do
+    setup do
+      contact = %Address{street: "Main", secret: "S1"}
+      TestRepo.insert!(%Customer{name: "Cy", tags: "T1", secret: "S1", contact: contact})
+      TestRepo.insert!(%Order{title: "O", customer_id: 1})
+      TestRepo.insert!(%Tag{label: "L", order_id: 1})
+      :ok
+    end
+
+    test "a preloaded association does not reveal a field with the same name" do
+      assert {:ok, customer} = call(CustomerMCP, "get_nested", %{"id" => 1})
+      assert customer["orders"] == [%{"id" => 1, "tags" => [%{"id" => 1}]}]
+      refute Map.has_key?(customer, "tags")
+    end
+
+    test "an embedded schema from a custom type is part of the row" do
+      assert {:ok, %{"contact" => %{"street" => "Main"}}} =
+               call(CustomerMCP, "get_nested", %{"id" => 1})
+    end
+
+    test "rows that a scope selects as plain maps are filtered" do
+      row = %{"id" => 1, "name" => "Cy"}
+      assert {:ok, [^row]} = call(CustomerMCP, "list_plains", %{})
+      assert {:ok, %{"data" => [^row]}} = call(CustomerMCP, "list_plains", %{"limit" => 1})
+      assert {:ok, ^row} = call(CustomerMCP, "get_plain", %{"id" => 1})
+    end
+
+    test "errors on virtual fields and associations are still reported with except:" do
+      for {name, message} <- [{"orders", "are still open"}, {"password", "can't be blank"}] do
+        field = String.capitalize(name)
+        assert {:error, error} = call(CustomerMCP, "create_writer", %{"name" => name})
+        assert [%{field: ^field, message: ^message}] = error.data.errors
+      end
     end
   end
 
@@ -675,6 +804,9 @@ defmodule Ectomancer.FieldProtectionTest do
             [field_authorize: quote(do: fn field -> field != :salary end)],
             [field_authorize: quote(do: &Ectomancer.FieldProtectionTest.Rules.salary/3)],
             [field_authorize: quote(do: @rule)],
+            [field_authorize: {Ectomancer.FieldProtectionTest.Rules, :salary}],
+            [field_authorize: quote(do: {Ectomancer.FieldProtectionTest.Rules, :salary, []})],
+            [field_authorize: quote(do: %{salary: false})],
             [except: ["secret"]],
             [only: ["name"]],
             [except: :secret],
