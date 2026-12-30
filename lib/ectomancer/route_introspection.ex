@@ -18,6 +18,9 @@ defmodule Ectomancer.RouteIntrospection do
 
   require Logger
 
+  # Plug is optional; execute_route/5 checks that it is available first.
+  @compile {:no_warn_undefined, [Plug.Conn, Plug.Test]}
+
   @doc """
   Parses a Phoenix route path and extracts parameters.
   """
@@ -418,7 +421,7 @@ defmodule Ectomancer.RouteIntrospection do
       |> apply(action, [conn, string_params])
       |> format_controller_result()
     catch
-      :error, %Plug.Conn.AlreadySentError{} ->
+      :error, %{__struct__: Plug.Conn.AlreadySentError} ->
         {:ok, "Response sent"}
 
       kind, reason ->
@@ -449,12 +452,12 @@ defmodule Ectomancer.RouteIntrospection do
   end
 
   @doc false
-  def format_controller_result(%Plug.Conn{state: :sent} = conn) do
+  def format_controller_result(%{__struct__: Plug.Conn, state: :sent} = conn) do
     {:ok, "Status: #{conn.status} - Request processed successfully"}
   end
 
   @doc false
-  def format_controller_result(%Plug.Conn{} = conn) do
+  def format_controller_result(%{__struct__: Plug.Conn} = conn) do
     {:ok, "Status: #{conn.status || 200} - Request processed"}
   end
 

@@ -11,6 +11,9 @@ defmodule Ectomancer.Output do
   reaches nested records (e.g. batch results and preloaded associations).
   """
 
+  # Ecto and Decimal are optional, so their structs are matched by name. A
+  # `%Decimal{}` pattern does not compile when the dependency is missing.
+
   @doc """
   Recursively filters the fields of Ecto structs to the given allowlist.
 
@@ -40,7 +43,7 @@ defmodule Ectomancer.Output do
     end
   end
 
-  defp do_filter_fields(%Ecto.Association.NotLoaded{}, _allowed), do: nil
+  defp do_filter_fields(%{__struct__: Ecto.Association.NotLoaded}, _allowed), do: nil
 
   defp do_filter_fields(%{__struct__: module} = struct, allowed) when is_atom(module) do
     if function_exported?(module, :__schema__, 1) do
@@ -70,13 +73,13 @@ defmodule Ectomancer.Output do
     |> Map.new(fn {field, value} -> {field, do_filter_fields(value, allowed)} end)
   end
 
-  defp to_json_value(%Ecto.Association.NotLoaded{}), do: nil
-  defp to_json_value(%Ecto.Schema.Metadata{}), do: nil
+  defp to_json_value(%{__struct__: Ecto.Association.NotLoaded}), do: nil
+  defp to_json_value(%{__struct__: Ecto.Schema.Metadata}), do: nil
   defp to_json_value(%Date{} = value), do: Date.to_iso8601(value)
   defp to_json_value(%Time{} = value), do: Time.to_iso8601(value)
   defp to_json_value(%NaiveDateTime{} = value), do: NaiveDateTime.to_iso8601(value)
   defp to_json_value(%DateTime{} = value), do: DateTime.to_iso8601(value)
-  defp to_json_value(%Decimal{} = value), do: Decimal.to_string(value)
+  defp to_json_value(%{__struct__: Decimal} = value), do: to_string(value)
 
   defp to_json_value(%{__struct__: module} = struct) when is_atom(module) do
     struct
