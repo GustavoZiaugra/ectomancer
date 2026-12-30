@@ -79,7 +79,7 @@ Using Ectomancer? [Add yourself to ADOPTERS.md](https://github.com/GustavoZiaugr
 <summary>Full feature list</summary>
 
 - **Schema → MCP tools** — auto-generates CRUD tools from `expose MyApp.Accounts.User`
-- **Route introspection** — `expose_routes MyAppWeb.Router` turns HTTP endpoints into callable tools
+- **Route introspection** — `expose_routes MyAppWeb.Router` turns HTTP endpoints into callable tools that run your router pipelines and controller plugs
 - **Authorization system** — inline functions, policy modules, or action-specific rules
 - **Fail-closed by default** — `expose` only enables read-only `list`/`get`; mutating actions require an `:authorize` option or an explicit `authorize: :none` opt-in, enforced at compile time (#139). The same guard covers mutating `expose_routes` routes and `expose_oban_jobs` `retry_job`/`cancel_job` tools
 - **Write-time scope enforcement** — `scope:` now covers writes too: created/upserted rows (including nested `create` with `associations:`) are re-selected through the scope and rolled back when not visible, and updated rows are re-checked after the write (#174)
@@ -468,6 +468,25 @@ expose_routes MyAppWeb.Router, methods: ["GET"] # read-only only
 expose_routes MyAppWeb.Router,
   authorize: fn actor, _action -> actor.role == :admin end
 ```
+
+Each route tool sends its request through your router, so router pipelines and
+controller plugs run too and can refuse the call. They find the MCP actor in
+`conn.assigns.ectomancer_actor`. The client's own headers, cookies and session are
+not passed on, so let your authentication plug accept that assign:
+
+```elixir
+def fetch_current_user(conn, _opts) do
+  case conn.assigns[:ectomancer_actor] do
+    %MyApp.Accounts.User{} = user -> assign(conn, :current_user, user)
+    _ -> fetch_current_user_from_session(conn)
+  end
+end
+```
+
+Tools take path parameters by name, query parameters in `query`, and the JSON body
+of `POST`/`PUT`/`PATCH` routes in `body`. They return the status and the response
+body, cut at `max_response_bytes:` (100,000 by default). See
+`Ectomancer.RouteIntrospection` for details.
 
 ### OAuth discovery (claude.ai custom connectors)
 

@@ -45,17 +45,17 @@ defmodule Ectomancer.PolicyModuleTest do
   end
 
   defmodule PageController do
-    def index(conn, _params), do: %{conn | status: 200}
-    def delete(conn, _params), do: %{conn | status: 200}
+    use Phoenix.Controller, formats: []
+
+    def index(conn, _params), do: text(conn, "pages")
+    def delete(conn, _params), do: text(conn, "deleted")
   end
 
   defmodule Router do
-    def __routes__ do
-      [
-        %{path: "/pages", plug: PageController, plug_opts: :index, verb: :get},
-        %{path: "/pages/:id", plug: PageController, plug_opts: :delete, verb: :delete}
-      ]
-    end
+    use Phoenix.Router, helpers: false
+
+    get("/pages", PageController, :index)
+    delete("/pages/:id", PageController, :delete)
   end
 
   @moduletag schemas: [Person], capture_log: true
@@ -410,7 +410,7 @@ defmodule Ectomancer.PolicyModuleTest do
   defp assert_admin_only(server, tool, arguments \\ %{}) do
     assert {:error, %{code: -32_001, message: message}, _} = call(server, tool, :user, arguments)
     assert message =~ "admins only"
-    assert {:reply, _, _} = call(server, tool, :admin, arguments)
+    assert {:reply, %{isError: false}, _} = call(server, tool, :admin, arguments)
   end
 
   defp call(server, tool, role, arguments) do

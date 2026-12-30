@@ -1,9 +1,66 @@
 defmodule Ectomancer.RouteIntrospection do
   @moduledoc """
-  Phoenix route introspection for Ectomancer.
+  Turns the routes of a Phoenix router into MCP tools.
+
+  Each tool sends an in-process request through the router, so the application's
+  own protection applies: router pipelines, controller plugs and `action_fallback`
+  run as they do for an HTTP request. If a plug halts the request, the tool returns
+  that response and the action does not run.
+
+  ## The actor
+
+  The actor of the MCP request (see `Ectomancer.Plug`) is in
+  `conn.assigns.ectomancer_actor` before the first plug runs. It is `nil` when there
+  is no actor. The MCP client's own headers, cookies and session are not passed on,
+  so a pipeline that identifies the user from those must also accept this assign:
+
+      def fetch_current_user(conn, _opts) do
+        case conn.assigns[:ectomancer_actor] do
+          %MyApp.Accounts.User{} = user -> assign(conn, :current_user, user)
+          _ -> fetch_current_user_from_session(conn)
+        end
+      end
+
+  Only the server sets this assign. Tool arguments cannot change it.
+
+  ## Arguments
+
+    * Each path parameter is a required string. A glob (`*path`) is an optional
+      string of segments separated by `/`. Values are percent-encoded, so they
+      cannot change the rest of the path. Empty, `.` and `..` segments are refused,
+      as are values that lead to another route of the router.
+    * `query` is an object with the query parameters.
+    * `body` is an object, sent as JSON. Only `POST`, `PUT` and `PATCH` tools
+      have it.
+
+  When a path parameter is itself named `query` or `body`, the object is named
+  `query_params` or `body_params` instead.
+
+  ## The request
+
+  The session is empty and is not kept. Endpoint plugs do not run. The host is
+  always `www.example.com`, so routes in a scope for another host are refused. The
+  remote address is `0.0.0.0`. CSRF protection is off, because no browser session is
+  involved.
+
+  ## The result
+
+  The tool returns the status, the `location` header if there is one, and the body.
+  Statuses from 400 are returned as tool errors. The body is cut at
+  `:max_response_bytes` (100,000 by default), and binary bodies are described
+  instead of returned.
+
+  ## Tool names
+
+  A tool is named after the method and path, such as `get_users` and `get_user` for
+  `/users` and `/users/:id`. When routes would share a name, those with path
+  parameters get them as a suffix: `get_series` and `get_series_by_id`.
 
   This module requires Plug to be available at runtime for route execution.
   """
+
+  alias Ectomancer.RouteIntrospection.Dispatcher
+  alias Plug.Conn.Query
 
   @http_method_prefixes %{
     "GET" => "get",
@@ -18,8 +75,19 @@ defmodule Ectomancer.RouteIntrospection do
 
   require Logger
 
-  # Plug is optional; execute_route/5 checks that it is available first.
-  @compile {:no_warn_undefined, [Plug.Conn, Plug.Test]}
+  @body_http_methods ["POST", "PUT", "PATCH"]
+
+  @default_max_response_bytes 100_000
+
+  # Plug and Phoenix are optional; validate_router!/1 checks for them first.
+  @compile {:no_warn_undefined,
+            [
+              Dispatcher,
+              Phoenix.Router,
+              Plug.Conn,
+              Query,
+              Plug.Exception
+            ]}
 
   @doc """
   Parses a Phoenix route path and extracts parameters.
@@ -124,9 +192,16 @@ defmodule Ectomancer.RouteIntrospection do
     if function_exported?(router_module, :__routes__, 0) do
       router_module.__routes__()
       |> extract_routes()
+      |> Enum.reject(&forward?(router_module, &1))
     else
       []
     end
+  end
+
+  # Phoenix 1.7 marks forwards here, Phoenix 1.8 in the route's metadata.
+  defp forward?(router_module, {method, _path, plug, _opts}) do
+    method == "*" and function_exported?(router_module, :__forward__, 1) and
+      router_module.__forward__(plug) != nil
   end
 
   defp extract_routes(routes) when is_list(routes) do
@@ -146,12 +221,18 @@ defmodule Ectomancer.RouteIntrospection do
     end)
   end
 
+  # Only controller actions become tools. Forwards (such as the MCP endpoint
+  # itself), LiveViews and plugs with other options have no action to call.
+  defp extract_from_map_route(%{metadata: %{forward: _}}), do: []
+  defp extract_from_map_route(%{plug: Phoenix.LiveView.Plug}), do: []
+
   defp extract_from_map_route(%{
          path: path,
          plug: controller,
          plug_opts: action,
          verb: verb
-       }) do
+       })
+       when is_atom(action) and action != nil do
     method =
       case verb do
         :* -> "*"
@@ -226,7 +307,8 @@ defmodule Ectomancer.RouteIntrospection do
   route is exposed without an `:authorize` option and without an explicit public
   opt-out (`authorize: :none`/`:public`). Authorization inherited from
   `use Ectomancer, authorize: ...` satisfies the guard. Read-only (`GET`) routes
-  are always allowed; restrict exposure to them with `methods: ["GET"]`.
+  are always allowed; restrict exposure to them with `methods: ["GET"]`. They are
+  then protected only by the router's pipelines and the controller's plugs.
 
       expose_routes MyAppWeb.Router, authorize: fn actor, _action -> actor.role == :admin end
 
@@ -244,7 +326,10 @@ defmodule Ectomancer.RouteIntrospection do
     * `:except` - Skip matching paths
     * `:methods` - Only expose matching HTTP methods
     * `:namespace` - Prefix tool names with a namespace
-    * `:authorize` - Authorization handler (function, policy module, or `:none`/`:public`)
+    * `:authorize` - Authorization handler (function, policy module, or `:none`/`:public`).
+      It runs before the request; the application's own plugs run in any case.
+    * `:max_response_bytes` - The most bytes of a response body that a tool returns
+      (default: 100,000)
   """
   defmacro expose_routes(router_module, opts \\ []) do
     router = Macro.expand(router_module, __CALLER__)
@@ -256,6 +341,11 @@ defmodule Ectomancer.RouteIntrospection do
     filtered_routes = filter_routes(routes, opts)
 
     namespace = Keyword.get(opts, :namespace)
+
+    max_response_bytes =
+      opts
+      |> Keyword.get(:max_response_bytes, @default_max_response_bytes)
+      |> validate_max_response_bytes!()
 
     global_auth_raw = Ectomancer.fetch_global_auth(__CALLER__.module)
 
@@ -273,11 +363,19 @@ defmodule Ectomancer.RouteIntrospection do
     )
 
     tool_definitions =
-      Enum.map(filtered_routes, fn route ->
-        tool_name = build_tool_name(route, namespace)
-        check_collision!(__CALLER__.module, tool_name)
+      filtered_routes
+      |> assign_tool_names(namespace)
+      |> Enum.map(fn {route, tool_name} ->
         auth_handler = Ectomancer.Authorization.handler_for(auth_config, route_action(route))
-        generate_route_tool(route, tool_name, namespace, auth_handler)
+
+        generate_route_tool(
+          router,
+          route,
+          tool_name,
+          namespace,
+          auth_handler,
+          max_response_bytes
+        )
       end)
 
     quote do
@@ -349,38 +447,96 @@ defmodule Ectomancer.RouteIntrospection do
     end
   end
 
-  defp check_collision!(caller_module, tool_name) do
-    tool_module = Module.concat(caller_module, "Tool.#{Macro.camelize(to_string(tool_name))}")
+  defp validate_max_response_bytes!(max) when is_integer(max) and max > 0, do: max
 
-    if Code.ensure_loaded?(tool_module) do
-      IO.warn("Route tool naming collision: #{tool_name}")
+  defp validate_max_response_bytes!(other) do
+    raise ArgumentError,
+          "expose_routes expects :max_response_bytes to be a positive integer, " <>
+            "got: #{Macro.to_string(other)}"
+  end
+
+  @doc false
+  # Gives every route its own tool name. Names that only one route has never
+  # change, because clients refer to them.
+  def assign_tool_names(routes, namespace) do
+    named = Enum.map(routes, &{&1, build_tool_name(&1, namespace)})
+    counts = Enum.frequencies_by(named, fn {_route, name} -> name_key(name) end)
+
+    taken =
+      for {_route, name} <- named, counts[name_key(name)] == 1, into: MapSet.new() do
+        name_key(name)
+      end
+
+    {named, _taken} =
+      Enum.map_reduce(named, taken, fn {route, name}, taken ->
+        if counts[name_key(name)] == 1 do
+          {{route, name}, taken}
+        else
+          name = Enum.find(name_candidates(route, name), &(name_key(&1) not in taken))
+          {{route, name}, MapSet.put(taken, name_key(name))}
+        end
+      end)
+
+    named
+  end
+
+  # The tool module is named after the camelized tool name.
+  defp name_key(name), do: name |> to_string() |> Macro.camelize()
+
+  defp name_candidates({_method, path, _controller, action}, name) do
+    {_static_path, params} = parse_path_params(path)
+
+    specific =
+      if params == [],
+        do: to_string(name),
+        else: "#{name}_by_#{Enum.map_join(params, "_and_", fn {param, _type} -> param end)}"
+
+    [specific, "#{specific}_#{action}"]
+    |> Stream.concat(Stream.map(Stream.iterate(2, &(&1 + 1)), &"#{specific}_#{action}_#{&1}"))
+    |> Stream.map(&String.to_atom/1)
+  end
+
+  @doc false
+  # Runs in the body of the server module, after the tools defined above it.
+  def warn_on_collision(components, tool_name) do
+    if Enum.any?(components, fn {_module, opts} -> opts[:name] == tool_name end) do
+      IO.warn(
+        "Route tool naming collision: #{tool_name} is already defined in this server " <>
+          "and will be replaced. Pass :namespace to expose_routes to rename the route tools."
+      )
     end
   end
 
-  defp generate_route_tool(route, tool_name, namespace, auth_handler) do
+  defp generate_route_tool(router, route, tool_name, namespace, auth_handler, max_response_bytes) do
     {method, path, controller, action} = route
 
     {_path_template, route_params} = parse_path_params(path)
 
-    description = build_route_description(method, path, controller, action, namespace)
+    description =
+      build_route_description(method, path, controller, action, namespace) <>
+        build_argument_description(method, path)
 
     handler =
       quote do
-        fn params, _actor ->
-          execute_route(
-            unquote(method),
-            unquote(path),
-            unquote(controller),
-            unquote(action),
-            params
+        fn params, actor ->
+          Ectomancer.RouteIntrospection.execute_route(
+            unquote(router),
+            unquote(route |> Tuple.to_list() |> then(&{:{}, [], &1})),
+            params,
+            actor,
+            unquote(max_response_bytes)
           )
         end
       end
 
-    param_declarations = build_param_declarations(route_params)
+    param_declarations =
+      build_param_declarations(route_params ++ data_param_declarations(method, path))
 
     quote do
-      import Ectomancer.RouteIntrospection, only: [execute_route: 5]
+      Ectomancer.RouteIntrospection.warn_on_collision(
+        Module.get_attribute(__MODULE__, :components) || [],
+        unquote(to_string(tool_name))
+      )
 
       tool unquote(tool_name) do
         description(unquote(description))
@@ -390,6 +546,28 @@ defmodule Ectomancer.RouteIntrospection do
         handle(unquote(handler))
       end
     end
+  end
+
+  # The names of the arguments that hold the query and the body.
+  defp data_params(method, path) do
+    {_static_path, params} = parse_path_params(path)
+    bodies = if method in @body_http_methods, do: [:body, :body_params], else: []
+
+    pick = fn names -> Enum.find(names, &(not List.keymember?(params, &1, 0))) end
+    %{query: pick.([:query, :query_params]), body: pick.(bodies)}
+  end
+
+  defp data_param_declarations(method, path) do
+    for {_kind, name} <- data_params(method, path), name != nil, do: {name, :data}
+  end
+
+  defp build_argument_description(method, path) do
+    %{query: query, body: body} = data_params(method, path)
+
+    Enum.join([
+      if(query, do: ". Query parameters go in `#{query}`", else: ""),
+      if(body, do: ". The JSON request body goes in `#{body}`", else: "")
+    ])
   end
 
   @doc false
@@ -405,10 +583,10 @@ defmodule Ectomancer.RouteIntrospection do
   @doc false
   def build_param_declarations(route_params) do
     route_params
-    |> Enum.map(fn {param_name, _param_type} ->
-      quote do
-        param(unquote(param_name), :string)
-      end
+    |> Enum.map(fn
+      {name, :param} -> quote(do: param(unquote(name), :string, required: true))
+      {name, :glob} -> quote(do: param(unquote(name), :string))
+      {name, :data} -> quote(do: param(unquote(name), :map))
     end)
     |> case do
       [] -> quote(do: :ok)
@@ -429,29 +607,34 @@ defmodule Ectomancer.RouteIntrospection do
   end
 
   @doc false
-  def execute_route(method, path, controller, action, params) do
+  def execute_route(
+        router,
+        {method, path, _controller, action} = route,
+        params,
+        actor,
+        max_response_bytes \\ @default_max_response_bytes
+      ) do
     validate_plug_available!()
 
-    {url, path_params} = build_url_with_params(path, params)
-    http_method = normalize_http_method(method)
-    conn = build_plug_conn(http_method, url, params, path_params)
-    string_params = normalize_params(params)
+    params = normalize_params(params)
+    names = data_params(method, path)
 
-    try do
-      controller
-      |> apply(action, [conn, string_params])
-      |> format_controller_result()
-    catch
-      :error, %{__struct__: Plug.Conn.AlreadySentError} ->
-        {:ok, "Response sent"}
+    with {:ok, request_path} <- build_request_path(path, params),
+         {:ok, query} <- encode_query(params, names.query),
+         {:ok, body} <- fetch_map(params, names.body) do
+      conn =
+        method
+        |> normalize_http_method()
+        |> Dispatcher.conn(request_path, query, body, max_response_bytes)
+        |> Plug.Conn.assign(:ectomancer_actor, actor)
+        |> Plug.Conn.put_private(:plug_skip_csrf_protection, true)
+        |> put_empty_session()
 
-      kind, reason ->
-        Logger.error(
-          "Ectomancer route #{action} crashed: " <>
-            Exception.format(kind, reason, __STACKTRACE__)
-        )
-
-        {:error, "Controller error"}
+      if reaches_route?(conn, router, route) do
+        conn |> Dispatcher.dispatch(router) |> format_result("#{method} #{path} (#{action})")
+      else
+        {:tool_error, "These arguments do not lead to the route #{method} #{path}"}
+      end
     end
   end
 
@@ -459,6 +642,44 @@ defmodule Ectomancer.RouteIntrospection do
     unless Code.ensure_loaded?(Plug) do
       raise ArgumentError,
             "expose_routes requires Plug to be available. Add {:plug, \"~> 1.16\"} to your dependencies."
+    end
+  end
+
+  # The router could match another route than the exposed one, for example
+  # "/users/me" for "/users/:id". That route may not be exposed, or may have
+  # different authorization, so it must not run.
+  defp reaches_route?(conn, router, {_method, path, controller, action}) do
+    segments = Enum.map(conn.path_info, &URI.decode/1)
+
+    match?(
+      %{route: ^path, plug: ^controller, plug_opts: ^action},
+      Phoenix.Router.route_info(router, conn.method, segments, conn.host)
+    )
+  end
+
+  # Lets fetch_session/2 succeed without Plug.Session, which is an endpoint plug.
+  defp put_empty_session(conn) do
+    conn
+    |> Plug.Conn.put_private(:plug_session, %{})
+    |> Plug.Conn.put_private(:plug_session_fetch, :done)
+  end
+
+  defp encode_query(params, name) do
+    case fetch_map(params, name) do
+      {:ok, nil} -> {:ok, ""}
+      {:ok, query} -> {:ok, Query.encode(query)}
+      error -> error
+    end
+  rescue
+    error in ArgumentError ->
+      {:tool_error, "Invalid query: #{Exception.message(error)}"}
+  end
+
+  defp fetch_map(params, name) do
+    case params[to_string(name)] do
+      nil -> {:ok, nil}
+      map when is_map(map) -> {:ok, map}
+      _ -> {:tool_error, "Invalid #{name}: must be an object"}
     end
   end
 
@@ -473,69 +694,118 @@ defmodule Ectomancer.RouteIntrospection do
   end
 
   @doc false
-  def format_controller_result(%{__struct__: Plug.Conn, state: :sent} = conn) do
-    {:ok, "Status: #{conn.status} - Request processed successfully"}
+  # Builds the request path one segment at a time. Values are encoded, so that
+  # each one stays inside its own segment.
+  def build_request_path(path_template, params) do
+    path_template
+    |> String.split("/", trim: true)
+    |> Enum.reduce_while({:ok, []}, fn segment, {:ok, acc} ->
+      case build_segment(split_segment(segment), params) do
+        {:ok, segments} -> {:cont, {:ok, [acc | segments]}}
+        error -> {:halt, error}
+      end
+    end)
+    |> case do
+      {:ok, []} -> {:ok, "/"}
+      {:ok, segments} -> {:ok, IO.iodata_to_binary(segments)}
+      error -> error
+    end
   end
 
-  @doc false
-  def format_controller_result(%{__struct__: Plug.Conn} = conn) do
-    {:ok, "Status: #{conn.status || 200} - Request processed"}
+  defp build_segment({:static, segment}, _params), do: {:ok, ["/", encode_segment(segment)]}
+
+  defp build_segment({:param, prefix, name}, params) do
+    value = to_string(params[name])
+
+    if value == "" or (prefix <> value) in [".", ".."] do
+      invalid_path_param(name)
+    else
+      {:ok, ["/", encode_segment(prefix <> value)]}
+    end
   end
 
-  @doc false
-  def format_controller_result({:error, reason}) do
-    Logger.error("Ectomancer route controller returned an error: #{inspect(reason)}")
-    {:ok, "Status: 500 - Request failed"}
+  defp build_segment({:glob, prefix, name}, params) do
+    segments = String.split(prefix <> to_string(params[name]), "/", trim: true)
+
+    if Enum.any?(segments, &(&1 in [".", ".."])) do
+      invalid_path_param(name)
+    else
+      {:ok, Enum.map(segments, &["/", encode_segment(&1)])}
+    end
   end
 
-  @doc false
-  def format_controller_result(result) do
-    {:ok, "Status: 200 - Request processed: #{inspect(result)}"}
+  defp invalid_path_param(name) do
+    {:tool_error, "Invalid #{name}: empty, \".\" and \"..\" path segments are not allowed"}
   end
 
-  defp build_plug_conn(method, url, _params, path_params) do
-    # Plug.Test installs a proper adapter; the empty string body lets
-    # controllers call read_body/1 without crashing.
-    conn = Plug.Test.conn(method, url, "")
+  defp encode_segment(segment), do: URI.encode(segment, &URI.char_unreserved?/1)
 
-    conn =
-      conn
-      |> Plug.Conn.put_private(:phoenix_router, true)
-      |> Plug.Conn.put_private(:phoenix_endpoint, true)
-      |> Plug.Conn.put_private(:plug_skip_csrf_protection, true)
-
-    conn = Plug.Conn.fetch_query_params(conn)
-    %{conn | path_params: path_params}
+  # Phoenix allows one parameter per segment, optionally after static text.
+  defp split_segment(segment) do
+    case Regex.run(~r/\A(.*?)(?<!\\)([:*])(\w+)\z/s, segment) do
+      [_, prefix, ":", name] -> {:param, prefix, name}
+      [_, prefix, "*", name] -> {:glob, prefix, name}
+      nil -> {:static, String.replace(segment, ["\\:", "\\*"], &String.last/1)}
+    end
   end
 
-  @doc false
-  def build_url_with_params(path_template, params) do
-    path_params =
-      path_template
-      |> String.split("/", trim: true)
-      |> Enum.filter(&String.starts_with?(&1, ":"))
-      |> Enum.map(fn ":" <> param -> param end)
+  defp format_result({:ok, %{status: status} = response}, _route) do
+    kind = if status >= 400, do: :tool_error, else: :ok
+    {kind, format_response(response)}
+  end
 
-    url =
-      Enum.reduce(path_params, path_template, fn param, url ->
-        placeholder = ":#{param}"
-        value = Map.get(params, param, Map.get(params, String.to_atom(param), placeholder))
-        String.replace(url, placeholder, to_string(value))
-      end)
+  defp format_result(:not_sent, route) do
+    Logger.error("Ectomancer route #{route} did not send a response")
+    {:error, "Controller error"}
+  end
 
-    path_params_map =
-      path_params
-      |> Enum.flat_map(fn param ->
-        value = Map.get(params, param, Map.get(params, String.to_atom(param), nil))
+  defp format_result({:crash, kind, reason, stack}, route) do
+    # Phoenix turns some exceptions into responses, such as 404 for a missing record.
+    status =
+      if kind == :error,
+        do: Plug.Exception.status(Exception.normalize(kind, reason, stack)),
+        else: 500
 
-        if value do
-          [{param, value}, {String.to_atom(param), value}]
-        else
-          []
-        end
-      end)
-      |> Enum.into(%{})
+    if status in 400..499 do
+      {:tool_error, "Status: #{status}"}
+    else
+      Logger.error("Ectomancer route #{route} crashed: " <> Exception.format(kind, reason, stack))
+      {:error, "Controller error"}
+    end
+  end
 
-    {url, path_params_map}
+  defp format_response(%{status: status, headers: headers} = response) do
+    location =
+      case List.keyfind(headers, "location", 0) do
+        {_, url} -> "\nLocation: #{url}"
+        nil -> ""
+      end
+
+    Enum.join(["Status: #{status}#{location}" | format_body(response)], "\n\n")
+  end
+
+  defp format_body(%{size: 0}), do: []
+
+  defp format_body(%{body: body, size: size, headers: headers}) do
+    cut? = size > byte_size(body)
+
+    case :unicode.characters_to_binary(body) do
+      text when is_binary(text) and cut? -> [text, cut_note(text, size)]
+      text when is_binary(text) -> [text]
+      # The limit can fall inside a character
+      {:incomplete, text, _rest} when cut? -> [text, cut_note(text, size)]
+      _ -> ["[Binary response not shown: #{content_type(headers)}, #{size} bytes]"]
+    end
+  end
+
+  defp cut_note(text, size) do
+    "[Response cut: the first #{byte_size(text)} of #{size} bytes are shown]"
+  end
+
+  defp content_type(headers) do
+    case List.keyfind(headers, "content-type", 0) do
+      {_, type} -> type
+      nil -> "unknown type"
+    end
   end
 end

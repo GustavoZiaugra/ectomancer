@@ -34,7 +34,8 @@ defmodule Ectomancer do
           end
         end
 
-        # Expose Phoenix routes as MCP tools (read-only GET routes)
+        # Expose Phoenix routes as MCP tools (read-only GET routes).
+        # Your router pipelines and controller plugs run for every call.
         expose_routes MyAppWeb.Router, methods: ["GET"]
         # Generates: get_users, get_user, etc.
 

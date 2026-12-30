@@ -29,19 +29,22 @@ defmodule Ectomancer.OutputTest do
   end
 
   defmodule DoubleSendController do
+    use Phoenix.Controller, formats: [:json]
+
     def show(conn, _params) do
       conn |> Plug.Conn.send_resp(200, "first") |> Plug.Conn.send_resp(200, "second")
     end
   end
 
+  defmodule DoubleSendRouter do
+    use Phoenix.Router, helpers: false
+    get("/", DoubleSendController, :show)
+  end
+
   test "a controller that sends twice is reported as sent" do
-    assert Ectomancer.RouteIntrospection.execute_route(
-             "GET",
-             "/",
-             DoubleSendController,
-             :show,
-             %{}
-           ) ==
-             {:ok, "Response sent"}
+    route = {"GET", "/", DoubleSendController, :show}
+
+    assert Ectomancer.RouteIntrospection.execute_route(DoubleSendRouter, route, %{}, nil) ==
+             {:ok, "Status: 200\n\nfirst"}
   end
 end
