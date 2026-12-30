@@ -220,7 +220,7 @@ defmodule Ectomancer.Resource do
             {:ok, content} when is_binary(content) ->
               response = %Anubis.Server.Response{
                 type: :resource,
-                content: [%{"type" => "text", "text" => content}]
+                contents: %{"text" => content}
               }
 
               {:reply, response, frame}

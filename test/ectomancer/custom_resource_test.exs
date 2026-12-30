@@ -167,7 +167,7 @@ defmodule Ectomancer.CustomResourceTest do
       {:reply, response, _frame} = ResourceMCP.Resource.SystemStatus.read(%{}, frame)
 
       assert response.type == :resource
-      assert [%{"type" => "text", "text" => json_content}] = response.content
+      assert %{"text" => json_content} = response.contents
       assert json_content == ~s({"status": "healthy", "uptime": 3600})
     end
   end
@@ -184,7 +184,7 @@ defmodule Ectomancer.CustomResourceTest do
         ResourceMCP.Resource.Documentation.read(%{"params" => %{"path" => "readme"}}, frame)
 
       assert response.type == :resource
-      assert [%{"type" => "text", "text" => content}] = response.content
+      assert %{"text" => content} = response.contents
       assert content =~ "# Project README"
     end
 
@@ -207,7 +207,7 @@ defmodule Ectomancer.CustomResourceTest do
       {:reply, response, _frame} = ResourceMCP.Resource.AdminData.read(%{}, frame)
 
       assert response.type == :resource
-      assert [%{"type" => "text", "text" => json}] = response.content
+      assert %{"text" => json} = response.contents
       assert json =~ "admin-only-data"
     end
 
@@ -235,7 +235,7 @@ defmodule Ectomancer.CustomResourceTest do
       {:reply, response, _frame} = ResourceMCP.Resource.PublicInfo.read(%{}, frame)
 
       assert response.type == :resource
-      assert [%{"type" => "text", "text" => json}] = response.content
+      assert %{"text" => json} = response.contents
       assert json =~ "1.0.0"
     end
   end
@@ -264,7 +264,7 @@ defmodule Ectomancer.CustomResourceTest do
       {:reply, response, _frame} = ResourceMCP.Resource.ErrorProne.read(%{"type" => "ok"}, frame)
 
       assert response.type == :resource
-      assert [%{"type" => "text", "text" => "all good"}] = response.content
+      assert %{"text" => "all good"} = response.contents
     end
 
     test "resource with non-binary, non-not_found error returns generic error" do

@@ -58,7 +58,7 @@ defmodule Ectomancer.ResourceTest do
       {:reply, response, _frame} = ResourceMCP.Resource.TestUser.read(%{}, frame)
 
       assert response.type == :resource
-      assert [%{"type" => "text", "text" => json}] = response.content
+      assert %{"text" => json} = response.contents
 
       metadata = Jason.decode!(json)
 
@@ -76,7 +76,7 @@ defmodule Ectomancer.ResourceTest do
 
       {:reply, response, _frame} = ResourceMCP.Resource.TestPost.read(%{}, frame)
 
-      assert [%{"text" => json}] = response.content
+      assert %{"text" => json} = response.contents
       metadata = Jason.decode!(json)
 
       title_field = Enum.find(metadata["fields"], fn f -> f["name"] == "title" end)
@@ -88,7 +88,7 @@ defmodule Ectomancer.ResourceTest do
       frame = %Anubis.Server.Frame{assigns: %{}}
 
       {:reply, response, _frame} = ResourceMCP.Resource.TestUser.read(%{}, frame)
-      assert [%{"text" => json}] = response.content
+      assert %{"text" => json} = response.contents
       metadata = Jason.decode!(json)
 
       # TestUser has list, get, create (not update or destroy)
@@ -103,7 +103,7 @@ defmodule Ectomancer.ResourceTest do
       frame = %Anubis.Server.Frame{assigns: %{}}
 
       {:reply, response, _frame} = ResourceMCP.Resource.TestPost.read(%{}, frame)
-      assert [%{"text" => json}] = response.content
+      assert %{"text" => json} = response.contents
       metadata = Jason.decode!(json)
 
       user_assoc = Enum.find(metadata["associations"], fn a -> a["name"] == "user" end)
@@ -127,7 +127,7 @@ defmodule Ectomancer.ResourceTest do
 
       {:reply, response, _frame} = ResourceMCP.Resource.Schemas.read(%{}, frame)
 
-      assert [%{"type" => "text", "text" => json}] = response.content
+      assert %{"text" => json} = response.contents
       result = Jason.decode!(json)
 
       assert is_map(result)
@@ -142,7 +142,7 @@ defmodule Ectomancer.ResourceTest do
       frame = %Anubis.Server.Frame{assigns: %{}}
 
       {:reply, response, _frame} = ResourceMCP.Resource.Schemas.read(%{}, frame)
-      assert [%{"text" => json}] = response.content
+      assert %{"text" => json} = response.contents
       result = Jason.decode!(json)
 
       test_user_entry = Enum.find(result["schemas"], fn s -> s["name"] == "test_user" end)
@@ -181,7 +181,7 @@ defmodule Ectomancer.ResourceTest do
       frame = %Anubis.Server.Frame{assigns: %{}}
 
       {:reply, response, _frame} = NoResourceMCP.Resource.Schemas.read(%{}, frame)
-      assert [%{"text" => json}] = response.content
+      assert %{"text" => json} = response.contents
       result = Jason.decode!(json)
 
       schema_names = Enum.map(result["schemas"], fn s -> s["name"] end)
@@ -206,7 +206,7 @@ defmodule Ectomancer.ResourceTest do
       frame = %Anubis.Server.Frame{assigns: %{}}
 
       {:reply, response, _frame} = NamespacedResourceMCP.Resource.Schemas.read(%{}, frame)
-      assert [%{"text" => json}] = response.content
+      assert %{"text" => json} = response.contents
       result = Jason.decode!(json)
 
       schema_names = Enum.map(result["schemas"], fn s -> s["name"] end)
