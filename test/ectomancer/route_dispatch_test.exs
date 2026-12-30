@@ -355,7 +355,7 @@ defmodule Ectomancer.RouteDispatchTest do
       end
 
       for name <- ["get_api_vault", "delete_api_vault"] do
-        assert {:tool_error, message} =
+        assert {:error, message} =
                  call(name, %{"id" => "1"}, server: ScopedServer, actor: actor(:admin))
 
         assert message =~ "row"

@@ -304,8 +304,9 @@ defmodule Ectomancer.RouteIntrospection do
       # Explicit public opt-in (mutating routes allowed)
       expose_routes MyAppWeb.Router, authorize: :none
 
-  Functions and policy modules receive `:get` for GET, `:create` for POST, `:update`
-  for PUT and PATCH, `:destroy` for DELETE, and `:execute` for all other methods.
+  Functions and policy modules receive `:get` for GET and HEAD, `:create` for POST,
+  `:update` for PUT and PATCH, `:destroy` for DELETE, and `:execute` for all other
+  methods.
 
   A policy that returns `{:ok, :scoped, fun}` allows only some rows. A route cannot
   apply that limit, so the call is refused. Pass an `:authorize` option that returns
@@ -378,6 +379,7 @@ defmodule Ectomancer.RouteIntrospection do
   defp route_action({method, _path, _controller, _action}) do
     case method do
       "GET" -> :get
+      "HEAD" -> :get
       "POST" -> :create
       "PUT" -> :update
       "PATCH" -> :update
@@ -509,18 +511,14 @@ defmodule Ectomancer.RouteIntrospection do
 
     handler =
       quote do
-        fn
-          params, actor, nil ->
-            Ectomancer.RouteIntrospection.execute_route(
-              unquote(router),
-              unquote(route |> Tuple.to_list() |> then(&{:{}, [], &1})),
-              params,
-              actor,
-              unquote(max_response_bytes)
-            )
-
-          _params, _actor, _scope ->
-            Ectomancer.RouteIntrospection.refuse_scope()
+        fn params, actor ->
+          Ectomancer.RouteIntrospection.execute_route(
+            unquote(router),
+            unquote(route |> Tuple.to_list() |> then(&{:{}, [], &1})),
+            params,
+            actor,
+            unquote(max_response_bytes)
+          )
         end
       end
 
@@ -537,7 +535,8 @@ defmodule Ectomancer.RouteIntrospection do
         description(unquote(description))
         unquote(param_declarations)
         unquote(generate_authorize_call(auth_handler))
-        __generated_tool__(unquote(route_action(route)))
+        # The controller would not know that the policy allows some rows only
+        __generated_tool__(unquote(route_action(route)), scopes: false)
         handle(unquote(handler))
       end
     end
@@ -599,13 +598,6 @@ defmodule Ectomancer.RouteIntrospection do
     else
       base
     end
-  end
-
-  @doc false
-  # The policy allows some rows only, and the controller would not know about it.
-  def refuse_scope do
-    {:tool_error,
-     "Unauthorized: the policy limits access to certain rows, which a route tool cannot apply"}
   end
 
   @doc false

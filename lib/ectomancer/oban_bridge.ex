@@ -52,6 +52,10 @@ if Code.ensure_loaded?(Oban) do
     authorize: ...` satisfies the guard. Read-only tools (`list_oban_queues`,
     `get_queue_depth`, `list_stuck_jobs`) are always allowed.
 
+    A policy that returns `{:ok, :scoped, fun}` allows only some rows. These tools cannot
+    apply that limit to jobs, so the call is refused. Pass `expose_oban_jobs` its own
+    `:authorize` option when the server-level policy returns a scope.
+
         expose_oban_jobs(authorize: fn actor, _ -> actor.role == :admin end)
 
         expose_oban_jobs authorize: [
@@ -213,7 +217,7 @@ if Code.ensure_loaded?(Oban) do
         tool unquote(tool_name) do
           description("List all Oban queues with job statistics")
           unquote(oban_authorize_call(auth_handler))
-          __generated_tool__(:list_queues)
+          __generated_tool__(:list_queues, scopes: false)
 
           handle(fn _params, _actor ->
             Queries.list_queues()
@@ -230,7 +234,7 @@ if Code.ensure_loaded?(Oban) do
           description("Get job count for a specific Oban queue")
           param(:queue_name, :string, required: true)
           unquote(oban_authorize_call(auth_handler))
-          __generated_tool__(:get_queue_depth)
+          __generated_tool__(:get_queue_depth, scopes: false)
 
           handle(fn params, _actor ->
             queue_name = params["queue_name"] || params[:queue_name]
@@ -251,7 +255,7 @@ if Code.ensure_loaded?(Oban) do
           param(:min_age_minutes, :integer)
           param(:limit, :integer)
           unquote(oban_authorize_call(auth_handler))
-          __generated_tool__(:list_stuck_jobs)
+          __generated_tool__(:list_stuck_jobs, scopes: false)
 
           handle(fn params, _actor ->
             filters =
@@ -278,7 +282,7 @@ if Code.ensure_loaded?(Oban) do
           description("Retry a failed or discarded Oban job by ID")
           param(:job_id, :integer, required: true)
           unquote(oban_authorize_call(auth_handler))
-          __generated_tool__(:retry_job)
+          __generated_tool__(:retry_job, scopes: false)
 
           handle(fn params, _actor ->
             job_id = params["job_id"] || params[:job_id]
@@ -296,7 +300,7 @@ if Code.ensure_loaded?(Oban) do
           description("Cancel or delete an Oban job by ID")
           param(:job_id, :integer, required: true)
           unquote(oban_authorize_call(auth_handler))
-          __generated_tool__(:cancel_job)
+          __generated_tool__(:cancel_job, scopes: false)
 
           handle(fn params, _actor ->
             job_id = params["job_id"] || params[:job_id]

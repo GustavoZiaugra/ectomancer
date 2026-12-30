@@ -45,7 +45,7 @@ defmodule Ectomancer.Authorization do
   | Defined with | Action |
   |--------------|--------|
   | `expose/2` | The exposed action: `:list`, `:get`, `:create`, `:update`, `:destroy`, `:restore`, `:upsert`, `:batch_create`, `:batch_update` or `:batch_destroy` |
-  | `expose_routes/2` | By HTTP method: `:get` for GET, `:create` for POST, `:update` for PUT and PATCH, `:destroy` for DELETE, and `:execute` for routes that match any method |
+  | `expose_routes/2` | By HTTP method: `:get` for GET and HEAD, `:create` for POST, `:update` for PUT and PATCH, `:destroy` for DELETE, and `:execute` for other methods and routes that match any method |
   | `expose_oban_jobs/1` | `:list_queues`, `:get_queue_depth`, `:list_stuck_jobs`, `:retry_job` or `:cancel_job` |
   | `tool/2` | By the first word of the name, with words separated as in `delete_user`, `delete-user` or `deleteUser`: `:list` (`list`, `index`, `all`), `:get` (`get`, `find`, `show`), `:create` (`create`, `new`, `add`), `:update` (`update`, `edit`, `modify`), `:destroy` (`destroy`, `delete`, `remove`), or `:batch_create`, `:batch_update`, `:batch_destroy`. Otherwise `:execute` |
   | `resource/2` | `:read` |
@@ -72,6 +72,8 @@ defmodule Ectomancer.Authorization do
       * `:schema` - The schema module (for context)
       * `:parent_auth` - Parent authorization config for cascading, with the same
         options. Both must pass, and when both return a scope, both are applied
+      * `:scopes` - Set to `false` when the caller cannot apply a scope. Then a policy
+        that returns one refuses the call (default: `true`)
 
   ## Returns
 
@@ -86,16 +88,36 @@ defmodule Ectomancer.Authorization do
       end
 
   When a scope is returned, it is automatically applied to all CRUD queries
-  (`list`, `get`, `update`, `destroy`) for that tool call.
+  (`list`, `get`, `update`, `destroy`) for that tool call. Custom tools have to apply
+  it themselves. Route tools, Oban tools and resources cannot apply it, so they refuse
+  the call.
   """
   @spec check(any(), atom(), keyword()) ::
           :ok | {:error, String.t()} | {:ok, :scoped, (term() -> term())}
   def check(actor, action, opts) do
     case check_parent(Keyword.get(opts, :parent_auth), actor, action) do
-      {:error, reason} -> {:error, reason}
-      parent -> opts |> Keyword.get(:handler) |> do_check(actor, action) |> combine(parent)
+      {:error, reason} ->
+        {:error, reason}
+
+      parent ->
+        opts
+        |> Keyword.get(:handler)
+        |> do_check(actor, action)
+        |> combine(parent)
+        |> refuse_scope(actor, action, opts)
     end
   end
+
+  defp refuse_scope({:ok, :scoped, _scope} = result, actor, action, opts) do
+    if Keyword.get(opts, :scopes, true) do
+      result
+    else
+      reason = "the policy limits access to certain rows, which cannot be applied here"
+      deny(actor, action, opts[:handler] || opts[:parent_auth], reason)
+    end
+  end
+
+  defp refuse_scope(result, _actor, _action, _opts), do: result
 
   @doc """
   Checks if authorization is configured.

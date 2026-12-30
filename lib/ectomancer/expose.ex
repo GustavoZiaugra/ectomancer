@@ -765,7 +765,7 @@ if Code.ensure_loaded?(Ecto) do
           description(unquote(description))
           unquote(params)
           unquote(auth_block)
-          __generated_tool__(unquote(action))
+          __generated_tool__(unquote(action), scopes: true)
           handle(unquote(handler))
         end
       end
