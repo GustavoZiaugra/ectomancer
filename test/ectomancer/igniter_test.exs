@@ -1,7 +1,11 @@
 defmodule Ectomancer.IgniterTest do
   use ExUnit.Case, async: false
 
+  import ExUnit.CaptureIO, only: [with_io: 2]
+
   alias Ectomancer.Igniter
+  alias Elixir.Igniter.Test, as: IgniterProject
+  alias Mix.Tasks.Ectomancer.Install
 
   setup do
     original_shell = Mix.shell()
@@ -53,6 +57,55 @@ end))
         assert_raise Mix.Error, ~r/no Ecto schemas found/i, fn ->
           Igniter.install(igniter, [])
         end
+      end)
+    end
+  end
+
+  describe "install/2 in a project with schemas" do
+    test "generates the MCP module, updates config and router, and supervises the server" do
+      in_tmp(fn ->
+        write_phoenix_project!()
+        {igniter, _io} = with_io("\n", fn -> Igniter.install(test_project(), []) end)
+
+        mcp = File.read!("lib/dummy/mcp.ex")
+        assert {:ok, _ast} = Code.string_to_quoted(mcp)
+        assert mcp =~ "defmodule Dummy.MCP do"
+        assert mcp =~ "expose Dummy.Accounts.User"
+
+        config = File.read!("config/config.exs")
+        assert {:ok, _ast} = Code.string_to_quoted(config)
+        assert config =~ "config :ectomancer"
+
+        router = File.read!("lib/dummy_web/router.ex")
+        assert {:ok, _ast} = Code.string_to_quoted(router)
+        assert router =~ "Ectomancer.Plug"
+
+        application = application_source(igniter)
+        assert {:ok, _ast} = Code.string_to_quoted(application)
+        assert application =~ "Dummy.MCP"
+        assert application =~ "streamable_http"
+      end)
+    end
+
+    test "leaves the project unchanged when run twice" do
+      in_tmp(fn ->
+        write_phoenix_project!()
+        with_io("\n", fn -> Igniter.install(test_project(), []) end)
+        first = snapshot()
+
+        with_io("\n", fn -> Igniter.install(test_project(), []) end)
+        assert snapshot() == first
+      end)
+    end
+
+    test "is reachable through the ectomancer.install task" do
+      in_tmp(fn ->
+        write_phoenix_project!()
+
+        {igniter, _io} =
+          with_io("\n", fn -> Install.igniter(test_project()) end)
+
+        assert application_source(igniter) =~ "Dummy.MCP"
       end)
     end
   end
@@ -166,6 +219,65 @@ end))
     else
       %{}
     end
+  end
+
+  defp test_project, do: IgniterProject.test_project(app_name: :dummy)
+
+  defp application_source(igniter) do
+    igniter.rewrite
+    |> Rewrite.source!("lib/dummy/application.ex")
+    |> Rewrite.Source.get(:content)
+  end
+
+  defp snapshot do
+    for path <- ["lib/dummy/mcp.ex", "config/config.exs", "lib/dummy_web/router.ex"] do
+      {path, File.read!(path)}
+    end
+  end
+
+  defp write_phoenix_project! do
+    File.mkdir_p!("config")
+    File.mkdir_p!("lib/dummy/accounts")
+    File.mkdir_p!("lib/dummy_web")
+    File.write!("config/config.exs", "import Config\n")
+
+    File.write!("mix.exs", """
+    defmodule Dummy.MixProject do
+      use Mix.Project
+
+      def project do
+        [app: :dummy, version: "0.1.0", deps: [{:ecto, "~> 3.12"}, {:plug, "~> 1.20"}]]
+      end
+    end
+    """)
+
+    # The installer compiles the project before it looks for schemas
+    schema = """
+    defmodule Dummy.Accounts.User do
+      use Ecto.Schema
+
+      schema "users" do
+        field :email, :string
+      end
+    end
+    """
+
+    File.write!("lib/dummy/accounts/user.ex", schema)
+    unless Code.ensure_loaded?(Dummy.Accounts.User), do: Code.compile_string(schema)
+
+    File.write!("lib/dummy_web/router.ex", """
+    defmodule DummyWeb.Router do
+      use Phoenix.Router
+
+      pipeline :api do
+        plug :accepts, ["json"]
+      end
+
+      scope "/", DummyWeb do
+        pipe_through :api
+      end
+    end
+    """)
   end
 
   defp in_tmp(fun) do
