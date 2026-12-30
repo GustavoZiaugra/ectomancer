@@ -1071,7 +1071,38 @@ if Code.ensure_loaded?(Ecto) do
       if function_exported?(schema_module, :changeset, 2) do
         schema_module.changeset(struct, attrs)
       else
-        Ecto.Changeset.cast(struct, attrs, writable_fields)
+        {embeds, fields} =
+          Enum.split_with(writable_fields, &(&1 in schema_module.__schema__(:embeds)))
+
+        struct
+        |> Ecto.Changeset.cast(attrs, fields)
+        |> cast_embeds(embeds)
+      end
+    end
+
+    # `Ectomancer.FieldAccess.permit/3` has removed the hidden fields inside them.
+    defp cast_embeds(changeset, embeds) do
+      Enum.reduce(embeds, changeset, fn embed, changeset ->
+        changeset
+        |> refuse_replacement(embed)
+        |> Ecto.Changeset.cast_embed(embed,
+          with: fn %{__struct__: module} = struct, attrs ->
+            changeset_for(module, struct, attrs, insertable_fields(module))
+          end
+        )
+      end)
+    end
+
+    # With `on_replace: :raise`, the default, replacing an embed is a mistake in the
+    # application. Here it is the client who asks for it, so it gets an error to read.
+    defp refuse_replacement(changeset, embed) do
+      case changeset.types do
+        %{^embed => {:embed, %{on_replace: :raise} = relation}} = types ->
+          types = %{types | embed => {:embed, %{relation | on_replace: :mark_as_invalid}}}
+          %{changeset | types: types}
+
+        _types ->
+          changeset
       end
     end
 

@@ -218,6 +218,7 @@ defmodule Ectomancer.DataLayerTest do
       end
 
       embeds_many(:addresses, Address, on_replace: :delete)
+      embeds_one(:origin, Address)
     end
   end
 
@@ -557,6 +558,139 @@ defmodule Ectomancer.DataLayerTest do
     test "is not written when the schema generates it" do
       for tool <- ["create_doc", "create_basket"] do
         assert {:ok, %{"id" => 1}} = call(KeyMCP, tool, %{"id" => 50})
+      end
+    end
+  end
+
+  describe "embeds" do
+    test "are published as objects" do
+      doc = properties(EmbedMCP, "create_doc")
+      assert doc["address"] == %{"type" => "object"}
+      assert doc["addresses"] == %{"type" => "array", "items" => %{"type" => "object"}}
+    end
+
+    test "are written by the changeset of the schema" do
+      assert {:ok, %{"id" => id, "address" => %{"street" => "Main"}, "addresses" => [_, _]}} =
+               call(EmbedMCP, "create_doc", %{
+                 "title" => "a",
+                 "address" => %{"street" => "Main"},
+                 "addresses" => [%{"street" => "Elm"}, %{"street" => "Oak"}]
+               })
+
+      assert {:ok, %{"address" => %{"street" => "High"}}} =
+               call(EmbedMCP, "update_doc", %{"id" => id, "address" => %{"street" => "High"}})
+
+      assert {:ok, %{"record" => %{"address" => %{"street" => "Low"}}}} =
+               call(EmbedMCP, "upsert_doc", %{"title" => "a", "address" => %{"street" => "Low"}})
+    end
+
+    test "can be written without a changeset/2" do
+      assert {:ok, %{"title" => "x", "size" => nil, "addresses" => []}} =
+               call(EmbedMCP, "create_plain_doc", %{"title" => "x"})
+
+      assert {:ok, %{"id" => id} = doc} =
+               call(EmbedMCP, "create_plain_doc", %{
+                 "title" => "y",
+                 "size" => %{"width" => 3, "marks" => [%{"street" => "Mark"}]},
+                 "addresses" => [%{"street" => "Main"}]
+               })
+
+      assert %{"width" => 3, "marks" => [%{"street" => "Mark"}]} = doc["size"]
+      assert [%{"street" => "Main"}] = doc["addresses"]
+
+      assert {:ok, %{"size" => %{"width" => 4, "marks" => [_]}, "title" => "z"}} =
+               call(EmbedMCP, "update_plain_doc", %{
+                 "id" => id,
+                 "title" => "z",
+                 "size" => %{"width" => 4}
+               })
+
+      records = [%{"size" => %{"width" => 5}}]
+
+      assert {:ok, %{"succeeded" => [%{"record" => %{"size" => %{"width" => 5}}}]}} =
+               call(EmbedMCP, "batch_create_plain_docs", %{"records" => records})
+
+      assert {:error, %{code: -32_602, data: %{errors: [%{field: "Size.width"}]}}} =
+               call(EmbedMCP, "create_plain_doc", %{"size" => %{"width" => "wide"}})
+    end
+
+    test "are not replaced when on_replace: does not allow it" do
+      args = %{"origin" => %{"street" => "Main"}}
+
+      assert {:ok, %{"id" => id, "origin" => %{"id" => origin_id}}} =
+               call(EmbedMCP, "create_plain_doc", args)
+
+      for origin <- [%{"street" => "High"}, nil] do
+        assert {:error, %{code: -32_602, data: %{errors: [%{field: "Origin"}]}}} =
+                 call(EmbedMCP, "update_plain_doc", %{"id" => id, "origin" => origin})
+      end
+
+      origin = %{"id" => origin_id, "street" => "High"}
+
+      assert {:ok, %{"origin" => %{"id" => ^origin_id, "street" => "High"}}} =
+               call(EmbedMCP, "update_plain_doc", %{"id" => id, "origin" => origin})
+    end
+
+    test "report their validation errors" do
+      assert {:error, %{code: -32_602, data: %{errors: errors}}} =
+               call(EmbedMCP, "create_doc", %{
+                 "address" => %{"street" => "x"},
+                 "addresses" => [%{"street" => "Main"}, %{"street" => "y"}]
+               })
+
+      assert [
+               %{field: "Address.street", message: "should be at least 3 character(s)"},
+               %{field: "Addresses.1.street", message: "should be at least 3 character(s)"}
+             ] = Enum.sort_by(errors, & &1.field)
+    end
+
+    test "keep to the field rules" do
+      assert {:ok, %{"id" => id, "address" => address}} =
+               call(EmbedMCP, "create_guarded", %{
+                 "title" => "a",
+                 "address" => %{"street" => "Main", "secret" => "PWN"},
+                 "addresses" => [%{"street" => "Main", "secret" => "PWN"}]
+               })
+
+      assert Map.keys(address) == ["id", "street"]
+      assert %{address: %{secret: nil}, addresses: [%{secret: nil}]} = TestRepo.get(Doc, id)
+
+      for {tool, args} <- [
+            {"create_guarded", %{}},
+            {"update_guarded", %{"id" => id}},
+            {"upsert_guarded", %{"title" => "a"}}
+          ],
+          embed <- [
+            %{"address" => %{"street" => "Main", "salary" => 9}},
+            %{"addresses" => [%{"street" => "Main", "salary" => 9}]}
+          ] do
+        assert {:error, %{code: -32_602, message: message}} =
+                 call(EmbedMCP, tool, Map.merge(args, embed))
+
+        assert message =~ "salary"
+      end
+
+      assert [%{address: %{street: "Main", salary: nil}}] = TestRepo.all(Doc)
+    end
+
+    test "keep to the field rules without a changeset/2" do
+      marks = [%{"street" => "Mark", "secret" => "PWN"}]
+      size = %{"width" => 1, "secret" => "PWN", "marks" => marks}
+
+      assert {:ok, %{"id" => id}} =
+               call(EmbedMCP, "create_guarded_plain", %{"size" => size})
+
+      assert %{size: %{width: 1, secret: nil, marks: [%{street: "Mark", secret: nil}]}} =
+               TestRepo.get(PlainDoc, id)
+
+      size = %{"marks" => [%{"salary" => 9}]}
+
+      for {tool, args} <- [
+            {"create_guarded_plain", %{"size" => size}},
+            {"update_guarded_plain", %{"id" => id, "size" => size}}
+          ] do
+        assert {:error, %{code: -32_602, message: message}} = call(EmbedMCP, tool, args)
+        assert message =~ "salary"
       end
     end
   end
