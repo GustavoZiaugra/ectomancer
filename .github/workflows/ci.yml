@@ -173,3 +173,27 @@ jobs:
 
     - name: Run tests
       run: mix test --warnings-as-errors
+
+  optional_deps:
+    name: install with ${{ matrix.deps || 'no optional deps' }}
+    runs-on: ubuntu-latest
+
+    strategy:
+      fail-fast: false
+      matrix:
+        deps: ['', 'plug', 'ecto', 'plug ecto']
+
+    steps:
+    - name: Checkout
+      uses: actions/checkout@v7
+      with:
+        persist-credentials: false
+
+    - name: Set up Elixir
+      uses: erlef/setup-beam@v1
+      with:
+        elixir-version: '1.20'
+        otp-version: '29'
+
+    - name: Compile and start in a new project
+      run: scripts/check_optional_deps.sh ${{ matrix.deps }}
