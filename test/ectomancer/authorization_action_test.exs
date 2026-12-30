@@ -182,6 +182,36 @@ defmodule Ectomancer.AuthorizationActionTest do
     assert action_for(Server, "SendMail") == :execute
   end
 
+  test "custom tool names can separate words in any way" do
+    names = [
+      "delete-user",
+      "deleteUser",
+      "DeleteUser",
+      "delete.user",
+      "delete user",
+      "DELETE_user"
+    ]
+
+    for name <- names do
+      server = Module.concat(__MODULE__, "Names#{System.unique_integer([:positive])}")
+
+      Code.eval_string("""
+      defmodule #{inspect(server)} do
+        use Ectomancer, name: "names", version: "1.0.0"
+
+        tool #{inspect(name)} do
+          authorize fn _actor, action -> {:error, "action: \#{action}"} end
+        end
+      end
+      """)
+
+      tool = Module.concat(server, "Tool.#{Macro.camelize(name)}")
+      frame = %Anubis.Server.Frame{assigns: %{}}
+      assert {:error, %{message: message}, _} = tool.execute(%{}, frame)
+      assert {name, message} == {name, "Unauthorized: action: destroy"}
+    end
+  end
+
   test "a rule by action allows reads and refuses destroy" do
     insert!(Doc, %{id: 1, title: "kept"})
     user = %Anubis.Server.Frame{assigns: %{ectomancer_actor: %{role: :user}}}

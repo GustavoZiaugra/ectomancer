@@ -47,13 +47,14 @@ defmodule Ectomancer.Authorization do
   | `expose/2` | The exposed action: `:list`, `:get`, `:create`, `:update`, `:destroy`, `:restore`, `:upsert`, `:batch_create`, `:batch_update` or `:batch_destroy` |
   | `expose_routes/2` | By HTTP method: `:get` for GET, `:create` for POST, `:update` for PUT and PATCH, `:destroy` for DELETE, and `:execute` for routes that match any method |
   | `expose_oban_jobs/1` | `:list_queues`, `:get_queue_depth`, `:list_stuck_jobs`, `:retry_job` or `:cancel_job` |
-  | `tool/2` | By the first word of the name: `:list` (`list`, `index`, `all`), `:get` (`get`, `find`, `show`), `:create` (`create`, `new`, `add`), `:update` (`update`, `edit`, `modify`), `:destroy` (`destroy`, `delete`, `remove`), or `:batch_create`, `:batch_update`, `:batch_destroy`. Otherwise `:execute` |
+  | `tool/2` | By the first word of the name, with words separated as in `delete_user`, `delete-user` or `deleteUser`: `:list` (`list`, `index`, `all`), `:get` (`get`, `find`, `show`), `:create` (`create`, `new`, `add`), `:update` (`update`, `edit`, `modify`), `:destroy` (`destroy`, `delete`, `remove`), or `:batch_create`, `:batch_update`, `:batch_destroy`. Otherwise `:execute` |
   | `resource/2` | `:read` |
 
   ## Invalid options
 
   An authorization option that Ectomancer does not understand, such as a misspelled
-  key, raises `ArgumentError` at compile time.
+  key, raises `ArgumentError` at compile time. So do two rules for the same thing, such
+  as two `authorize` in one tool.
   """
 
   # Keys of a rule list that apply to every action
@@ -167,7 +168,10 @@ defmodule Ectomancer.Authorization do
     case result do
       :ok -> :ok
       {:ok, :scoped, scope} when is_function(scope, 1) -> {:ok, :scoped, scope}
-      {:error, reason} -> deny(actor, action, handler, reason)
+      # Callers put the reason in a message
+      {:error, reason} when is_binary(reason) -> deny(actor, action, handler, reason)
+      {:error, reason} when is_atom(reason) -> deny(actor, action, handler, reason)
+      {:error, _} -> deny(actor, action, handler, "Unauthorized access to #{action}")
       false -> deny(actor, action, handler, "Unauthorized access to #{action}")
       {:ok, false} -> deny(actor, action, handler, "Unauthorized access to #{action}")
       _ -> deny(actor, action, handler, "Authorization check failed")
@@ -215,10 +219,15 @@ defmodule Ectomancer.Authorization do
   @doc false
   # Same, for the :authorize option of a macro
   def expand_option(opts, env) do
-    if Keyword.has_key?(opts, :authorize),
-      do: Keyword.update!(opts, :authorize, &expand_aliases(&1, env)),
-      else: opts
+    case opts |> Keyword.keys() |> Enum.filter(&like_authorize?/1) do
+      [] -> opts
+      [:authorize] -> Keyword.update!(opts, :authorize, &expand_aliases(&1, env))
+      keys -> raise ArgumentError, "Expected one :authorize option, got: #{inspect(keys)}"
+    end
   end
+
+  # `authorize`, or most likely meant to be: `authorise`, `authorized`, ...
+  defp like_authorize?(name), do: match?("authori" <> _, Atom.to_string(name))
 
   @doc """
   Parses an authorization handler into a canonical form.
@@ -262,6 +271,9 @@ defmodule Ectomancer.Authorization do
   defp split_rules!(rules) do
     if rules == [] or not Keyword.keyword?(rules), do: invalid_handler!(rules)
 
+    keys = Keyword.keys(rules)
+    if keys != Enum.uniq(keys), do: invalid_handler!(rules)
+
     case Keyword.split(rules, @default_keys) do
       {[], actions} -> {nil, actions}
       {[with: module], actions} -> {policy_module!(module), actions}
@@ -293,13 +305,56 @@ defmodule Ectomancer.Authorization do
   end
 
   @doc false
+  # The items of a tool, resource or prompt block. Macros of the app are expanded,
+  # because an authorization rule can come from one of them. `known` are the names
+  # that the block itself defines.
+  def block_items(block, known, env) do
+    items = expand_items(block, known, env)
+
+    case Enum.filter(items, &match?({:authorize, _, [_ | _]}, &1)) do
+      [_, _ | _] = rules ->
+        raise ArgumentError,
+              "Several authorization rules in one block: " <>
+                Enum.map_join(rules, ", ", &Macro.to_string/1)
+
+      _none_or_one ->
+        items
+    end
+  end
+
+  defp expand_items({:__block__, _, items}, known, env),
+    do: Enum.flat_map(items, &expand_items(&1, known, env))
+
+  defp expand_items({name, _, args} = item, known, env) when is_list(args) do
+    if name in [:authorize | known] or kernel_macro?(name, args, env) do
+      [item]
+    else
+      case Macro.expand_once(item, env) do
+        ^item -> [item]
+        expanded -> expand_items(expanded, known, env)
+      end
+    end
+  end
+
+  defp expand_items(item, _known, _env), do: [item]
+
+  defp kernel_macro?(name, args, env) do
+    is_atom(name) and {:macro, Kernel} in Macro.Env.lookup_import(env, {name, length(args)})
+  end
+
+  @doc false
   # The DSL macros ignore what they do not know. That must not happen to an
   # authorization rule, wherever it is written in the block.
   def reject_authorize!(ast, message) do
     Macro.prewalk(ast, fn
-      {:authorize, _, args} when is_list(args) -> raise ArgumentError, message
-      {{:., _, [_, :authorize]}, _, _} -> raise ArgumentError, message
-      other -> other
+      {name, _, args} = call when is_atom(name) and is_list(args) ->
+        if like_authorize?(name), do: raise(ArgumentError, message), else: call
+
+      {{:., _, [_, :authorize]}, _, _} ->
+        raise ArgumentError, message
+
+      other ->
+        other
     end)
 
     :ok

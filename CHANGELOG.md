@@ -21,14 +21,19 @@ your server.
   them work now.
 - **Authorization options that Ectomancer does not understand raise at compile time**
   instead of being ignored. Examples are unknown keys or actions in a list of rules,
-  an empty list, atoms that are not modules, `authorize` inside a condition, and
-  `authorize` in a prompt, which prompts do not support.
+  an empty list, atoms that are not modules, `authorize` inside a condition or outside
+  of a tool or resource, and `authorize` in a prompt, which prompts do not support.
+  Misspelled names such as `authorise` and `authorized` raise too, and so do two rules
+  for the same thing, where only one of them counted.
+- **Rules that come from a macro are enforced.** A tool or resource ignored a macro of
+  your app that expands to `authorize ...`. Such macros now work in tools, resources
+  and prompts, also for `description`, `param` and the others.
 - **Authorization functions and policies receive the real action.** Generated tools
   passed `:execute` for almost everything, so rules such as
   `action in [:list, :get]` or `action != :destroy` did not work. `expose` now passes
   the exposed action, `expose_routes` an action for the HTTP method, `expose_oban_jobs`
   the name of the rule, and custom tools the action their name starts with
-  (`delete_report` is `:destroy`). **Review rules that compare with `:execute`.**
+  (`delete_report`, `delete-report` and `deleteReport` are `:destroy`). **Review rules that compare with `:execute`.**
 - **The policy of `use Ectomancer, authorize: ...` applies to custom tools**, as
   documented. Custom tools without `authorize` were public. Use `authorize :none` in a
   tool that should stay public. A custom tool with its own `authorize` must pass both.
@@ -53,6 +58,8 @@ your server.
   instead of by all their fields.
 - Denials by policy modules emit `[:ectomancer, :authorization, :denied]`. Only denials
   by functions did.
+- A denial whose reason is not a string or an atom answers `-32001` with a general
+  message. It used to crash the call.
 - A resource whose policy returns a scope answers `-32001`, because a resource cannot
   apply it. It used to crash.
 - `Ectomancer.RateLimiter.init/0` no longer creates the table itself. The `:ectomancer`
