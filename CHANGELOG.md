@@ -5,6 +5,59 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- **Resources can be read.** `resources/read` failed with `Tool execution crashed` for
+  every custom resource and for the generated `ectomancer://schemas/{name}` resources.
+- The `ectomancer://schemas` resource, which lists the exposed schemas, is registered. It
+  was generated but never appeared in `resources/list`.
+- Whole numbers are accepted for `:float` parameters and for `:float` and `:decimal`
+  fields and their filters, for example `{"price": 10}`. The input schema says
+  `"type": "number"`, but only `10.5` or `10.0` worked. Handlers of `:float` parameters
+  still get floats.
+- `:decimal` fields and their filters accept strings such as `"10.50"`, so that no digits
+  are lost.
+- **Prompt arguments accept the strings that MCP clients send.** `"30"` is cast for an
+  `:integer` argument, and likewise for `:float`, `:boolean`, lists, maps and arrays. Only
+  raw JSON numbers and booleans worked, which the MCP specification does not allow.
+- A prompt with an `{:array, type}` argument no longer breaks `prompts/list` and the
+  session. `prompts/get` accepts arrays for it.
+- `prompts/list` no longer sends the internal keys `_type` and `_name`.
+- The `enum` of a prompt argument is enforced, as documented. Other values used to be
+  passed to the prompt.
+- `default: false` works for prompt arguments. So do `default:` and `enum:` values that
+  are expressions, such as `-1`, `~w(a b)` or a module attribute.
+- A tool call over WebSocket that takes longer than the request timeout (30 seconds by
+  default) gets a JSON-RPC error with the request `id`. It used to close the connection.
+- `Ectomancer.Server.get_actor/1` works with a real `Anubis.Server.Frame`. It raised.
+- The browser playground (`priv/ectomancer.html`) works again. It still used the HTTP+SSE
+  transport that 3.0 removed. It now speaks Streamable HTTP, can send a bearer token, and
+  no longer inserts text from the server into the page as HTML. The README shows how to
+  serve it from your app, which browsers require.
+
+### Changed
+
+- `param :name, :decimal` in a custom tool also accepts numbers, and its input schema says
+  `"number"` instead of `"string"`. The handler still gets a string. Text that is not a
+  number is refused.
+- The metadata of an exposed schema leaves out associations that `only:` or `except:`
+  hide.
+
+### Documentation
+
+- The `actor_from` examples use a function capture, `&MyApp.MCPAuth.actor/1`. The
+  anonymous functions shown before broke `mix release`, and the WebSocket example stopped
+  every `mix` command.
+- The WebSocket example reads the token from the `x-mcp-token` header. Phoenix does not
+  pass on the `authorization` header, which it used before.
+- The router examples no longer use `pipe_through :api`. Its `plug :accepts, ["json"]`
+  refuses the stream for server notifications.
+- The examples of custom tools, resources and prompts work as written: optional
+  parameters, string keys for URI variables and prompt arguments, and no call to a
+  `System` function that does not exist. The test suite now runs them.
+
 ## [3.1.0] - 2026-12-29
 
 ### Security

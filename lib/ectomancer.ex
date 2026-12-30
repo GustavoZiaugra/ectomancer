@@ -52,17 +52,12 @@ defmodule Ectomancer do
 
   3. Configure actor extraction:
 
+      # config/config.exs
       config :ectomancer,
-        actor_from: fn conn ->
-          conn
-          |> Plug.Conn.get_req_header("authorization")
-          |> List.first()
-          |> case do
-            nil -> {:error, :unauthorized}
-            "Bearer " <> token -> MyApp.Auth.verify_token(token)
-            _ -> {:error, :unauthorized}
-          end
-        end
+        repo: MyApp.Repo,
+        actor_from: &MyApp.MCPAuth.actor/1
+
+  `MyApp.MCPAuth` is a module of your app, see [Actor Extraction](#module-actor-extraction).
 
   ## Available Macros
 
@@ -99,7 +94,8 @@ defmodule Ectomancer do
 
   ## Actor Access in Tools
 
-  Tools receive the actor via frame.assigns:
+  The handler of a `tool` receives the actor as its second argument. Anubis components
+  that you write yourself find it in frame.assigns:
 
       defmodule MyApp.MCP.MyTool do
         def execute(params, frame) do
@@ -115,21 +111,30 @@ defmodule Ectomancer do
 
   ### 1. Configuration
 
-  Define an `actor_from` function in your config. This function receives the
-  `Plug.Conn` struct and returns the actor (or `{:error, reason}` to reject):
+  Write a function that receives the `Plug.Conn` struct and returns the actor (or
+  `{:error, reason}` to reject), and point `actor_from` to it:
 
-      config :ectomancer,
-        actor_from: fn conn ->
-          case Plug.Conn.get_req_header(conn, "authorization") do
-            ["Bearer " <> token] ->
-              case MyApp.Auth.verify_token(token) do
-                {:ok, user} -> user
-                {:error, _} -> {:error, :unauthorized}
-              end
-            _ ->
-              {:error, :unauthorized}
+      defmodule MyApp.MCPAuth do
+        def actor(%Plug.Conn{} = conn) do
+          conn |> Ectomancer.Plug.extract_bearer_token() |> verify()
+        end
+
+        defp verify(nil), do: {:error, :unauthorized}
+
+        defp verify(token) do
+          case MyApp.Auth.verify_token(token) do
+            {:ok, user} -> user
+            _ -> {:error, :unauthorized}
           end
         end
+      end
+
+      # config/config.exs
+      config :ectomancer, actor_from: &MyApp.MCPAuth.actor/1
+
+  Use a `&Module.function/1` capture, not `fn conn -> ... end`: `mix release` cannot
+  store anonymous functions from `config/config.exs`, and structs such as `%Plug.Conn{}`
+  are not available there.
 
   If no `actor_from` is configured, the actor defaults to `nil` (unauthenticated).
 

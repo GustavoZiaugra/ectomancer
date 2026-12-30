@@ -39,10 +39,11 @@ if Code.ensure_loaded?(Plug) do
 
     ### Streamable HTTP (default)
 
-        scope "/mcp" do
-          pipe_through :api
-          forward "/", Ectomancer.Plug, server: MyApp.MCP
-        end
+        forward "/mcp", Ectomancer.Plug, server: MyApp.MCP
+
+    Do not send it through a pipeline with `plug :accepts, ["json"]`, such as the `:api`
+    pipeline of a new Phoenix app. It refuses the stream for server notifications, which
+    MCP clients open with `Accept: text/event-stream`.
 
     ### WebSocket
 
@@ -62,39 +63,17 @@ if Code.ensure_loaded?(Plug) do
 
     ## Actor Extraction
 
-    The actor is extracted using the configured `actor_from` function:
+    The actor is extracted using the configured `actor_from` function, see
+    `extract_actor/1`:
 
-        config :ectomancer,
-          actor_from: fn conn ->
-            conn
-            |> Plug.Conn.get_req_header("authorization")
-            |> List.first()
-            |> case do
-              nil -> {:error, :unauthorized}
-              "Bearer " <> token -> MyApp.Auth.verify_token(token)
-              _ -> {:error, :unauthorized}
-            end
-          end
+        config :ectomancer, actor_from: &MyApp.MCPAuth.actor/1
 
     If no `actor_from` is configured, the actor defaults to `nil`.
 
     ### WebSocket Actor Extraction
 
-    For WebSocket connections, `actor_from` receives a map (not a `Plug.Conn`):
-
-        config :ectomancer,
-          actor_from: fn
-            %Plug.Conn{} = conn ->
-              # HTTP actor extraction
-              Ectomancer.Plug.extract_bearer_token(conn) |> verify_token()
-
-            info when is_map(info) ->
-              # WebSocket: extract from query params or x_headers
-              case info.params["token"] do
-                nil -> {:error, :unauthorized}
-                token -> verify_token(token)
-              end
-          end
+    For WebSocket connections, `actor_from` receives a map (not a `Plug.Conn`), see
+    `Ectomancer.Plug.WebSocket`.
 
     ## Options
 
@@ -215,19 +194,17 @@ if Code.ensure_loaded?(Plug) do
 
     ## Configuration
 
-        config :ectomancer,
-          actor_from: fn conn ->
-            case Plug.Conn.get_req_header(conn, "authorization") do
-              ["Bearer " <> token] -> MyApp.Auth.verify_token(token)
-              _ -> {:error, :unauthorized}
-            end
-          end
+        # config/config.exs
+        config :ectomancer, actor_from: &MyApp.MCPAuth.actor/1
+
+    Use a `&Module.function/1` capture, not `fn conn -> ... end`: `mix release` cannot
+    store anonymous functions from `config/config.exs`.
 
     ## Examples
 
         # With JWT token verification
-        config :ectomancer,
-          actor_from: fn conn ->
+        defmodule MyApp.MCPAuth do
+          def actor(conn) do
             with ["Bearer " <> token] <- Plug.Conn.get_req_header(conn, "authorization"),
                  {:ok, claims} <- MyApp.JWT.verify(token) do
               MyApp.Accounts.get_user!(claims["sub"])
@@ -235,15 +212,17 @@ if Code.ensure_loaded?(Plug) do
               _ -> {:error, :unauthorized}
             end
           end
+        end
 
         # With session cookie (read from conn before Plug session)
-        config :ectomancer,
-          actor_from: fn conn ->
+        defmodule MyApp.MCPAuth do
+          def actor(conn) do
             case Plug.Conn.get_req_header(conn, "cookie") do
               [cookie] -> MyApp.Auth.verify_session(cookie)
               _ -> {:error, :unauthorized}
             end
           end
+        end
 
         # Public API (no auth required)
         # Just omit actor_from — returns nil, tools without authorization pass through

@@ -26,24 +26,34 @@ if Code.ensure_loaded?(Phoenix.Socket.Transport) do
       - `:params` — query params from the WebSocket URL
       - `:connect_info` — configured connection info (`:x_headers`, `:uri`, etc.)
 
-    Example actor_from that handles both HTTP and WebSocket:
+    Example of a module that handles both HTTP and WebSocket:
 
-        config :ectomancer,
-          actor_from: fn
-            %Plug.Conn{} = conn ->
-              Ectomancer.Plug.extract_bearer_token(conn) |> verify_token()
-
-            ws_info when is_map(ws_info) ->
-              # WebSocket: extract token from query param or x-headers
-              case ws_info.params["token"] do
-                nil ->
-                  # Try Authorization header from x_headers
-                  headers = (ws_info.connect_info[:x_headers] || [])
-                  {_, token} = List.keyfind(headers, "authorization", 0, {nil, nil})
-                  String.replace_prefix(token || "", "Bearer ", "") |> verify_token()
-                token -> verify_token(token)
-              end
+        defmodule MyApp.MCPAuth do
+          def actor(%Plug.Conn{} = conn) do
+            conn |> Ectomancer.Plug.extract_bearer_token() |> verify()
           end
+
+          # From the x-mcp-token header, or ?token= for clients that cannot set headers
+          def actor(%{params: params, connect_info: connect_info}) do
+            headers = Map.new(connect_info[:x_headers] || [])
+            verify(headers["x-mcp-token"] || params["token"])
+          end
+
+          defp verify(nil), do: {:error, :unauthorized}
+
+          defp verify(token) do
+            case MyApp.Auth.verify_token(token) do
+              {:ok, user} -> user
+              _ -> {:error, :unauthorized}
+            end
+          end
+        end
+
+        # config/config.exs
+        config :ectomancer, actor_from: &MyApp.MCPAuth.actor/1
+
+    `:x_headers` only contains headers whose names start with `x-`, so the
+    `authorization` header is not available.
 
     If no `actor_from` is configured, the actor defaults to `nil`.
 
@@ -51,6 +61,14 @@ if Code.ensure_loaded?(Phoenix.Socket.Transport) do
 
     When `actor_from` returns `{:error, reason}`, the connection is refused with
     HTTP 403 before any MCP message is processed. Any other value is the actor.
+
+    ## Timeouts
+
+    A request that takes longer than 30 seconds is answered with a JSON-RPC error, and the
+    connection stays open. The tool is not stopped, and the next requests wait for it. The
+    `:request_timeout` option of the server changes the limit:
+
+        {MyApp.MCP, transport: {:streamable_http, start: true}, request_timeout: 60_000}
     """
 
     @behaviour Phoenix.Socket.Transport
